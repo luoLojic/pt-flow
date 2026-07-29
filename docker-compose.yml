@@ -1,0 +1,19 @@
+services:
+  pt-flow:
+    build:
+      context: .
+    image: pt-flow:0.1.0
+    container_name: pt-flow
+    restart: unless-stopped
+    ports:
+      - "8087:8087"
+    environment:
+      PT_FLOW_ADMIN_PASSWORD: ${PT_FLOW_ADMIN_PASSWORD:-adminadmin}
+      RUST_LOG: ${RUST_LOG:-pt_flow=info,pt_flow_web=info}
+    volumes:
+      - pt-flow-data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  pt-flow-data:

@@ -1,0 +1,23 @@
+[package]
+name = "pt-flow-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+pt-flow-config = { path = "../pt-flow-config" }
+pt-flow-core = { path = "../pt-flow-core" }
+pt-flow-db = { path = "../pt-flow-db" }
+pt-flow-downloader = { path = "../pt-flow-downloader" }
+pt-flow-site = { path = "../pt-flow-site" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+url.workspace = true

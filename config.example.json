@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "system": {
+    "timezone": "Asia/Shanghai",
+    "auto_tasks_enabled": true,
+    "web_bind": "0.0.0.0",
+    "web_port": 8087,
+    "reconnect_interval_secs": 180,
+    "deletion_retry_interval_secs": 180,
+    "deletion_attempt_interval_secs": 5
+  },
+  "sites": [],
+  "downloaders": [],
+  "download_rules": [],
+  "deletion_policies": []
+}
+

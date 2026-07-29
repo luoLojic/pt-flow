@@ -1,0 +1,1644 @@
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use pt_flow_config::{
+    AppConfig, ConditionField, ConditionOperator, ConditionValue, DeletionPolicyConfig,
+    DownloadRuleConfig, DownloaderConfig, DownloaderKind, ExpressionConfig, GroupOperator,
+    SiteAccountConfig, SortConfig, SortField,
+};
+use pt_flow_core::{InstanceState, Tri, utc_now_seconds};
+use pt_flow_db::{Database, ManagedTorrentRecord};
+use pt_flow_downloader::{
+    AddTorrentRequest, Downloader, MANAGED_CATEGORY, QbittorrentAdapter, TorrentView,
+    torrent_infohash,
+};
+use pt_flow_site::{CarptPlugin, MTeamPlugin, NormalizedTorrent, SearchPage, SitePlugin};
+use serde::Serialize;
+use tracing::{info, warn};
+
+const MANUAL_CATEGORY_SITE_PLUGIN_ID: &str = "manual-qb-category";
+const MANUAL_CATEGORY_RULE_ID: &str = "manual-category";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EvaluatedTorrent {
+    #[serde(flatten)]
+    pub torrent: NormalizedTorrent,
+    pub eligible: bool,
+    pub rejection_reasons: Vec<String>,
+    pub downloaded: bool,
+    pub final_failed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchResult {
+    pub page: u32,
+    pub total: Option<u64>,
+    pub has_more: bool,
+    pub torrents: Vec<EvaluatedTorrent>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SubmissionResult {
+    pub added: bool,
+    pub message: String,
+    pub infohash: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ScanReport {
+    pub inspected: usize,
+    pub eligible: usize,
+    pub added: usize,
+    pub skipped: usize,
+    pub failed: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloaderRuntimeStatus {
+    pub id: String,
+    pub connected: bool,
+    pub version: Option<String>,
+    pub uploaded_bytes: Option<u64>,
+    pub free_space_bytes: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConditionPreview {
+    pub field: ConditionField,
+    pub result: Tri,
+    pub actual: String,
+    pub missing: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeletionTorrentPreview {
+    pub infohash: String,
+    pub name: String,
+    pub category_adopted: bool,
+    pub size_bytes: Option<u64>,
+    pub is_complete: Option<bool>,
+    pub completed_at: Option<i64>,
+    pub seeding_time_secs: Option<u64>,
+    pub ratio: Option<String>,
+    pub upload_speed_bytes_per_sec: Option<u64>,
+    pub uploaded_bytes: Option<u64>,
+    pub added_at: i64,
+    pub expression_result: Tri,
+    pub eligible: bool,
+    pub conditions: Vec<ConditionPreview>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeletionPreview {
+    pub downloader_id: String,
+    pub state: InstanceState,
+    pub global_paused: bool,
+    pub free_space_bytes: u64,
+    pub threshold_bytes: u64,
+    pub managed_count: usize,
+    pub candidate_count: usize,
+    pub torrents: Vec<DeletionTorrentPreview>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReclaimReport {
+    pub downloader_id: String,
+    pub state: InstanceState,
+    pub global_paused: bool,
+    pub free_space_bytes: u64,
+    pub threshold_bytes: u64,
+    pub candidate_count: usize,
+    pub deleted: usize,
+    pub failed: usize,
+}
+
+#[derive(Debug, Clone)]
+struct DeletionMetrics {
+    size_bytes: Option<u64>,
+    is_complete: Option<bool>,
+    completed_at: Option<i64>,
+    seeding_time_secs: Option<u64>,
+    ratio: Option<f64>,
+    upload_speed_bytes_per_sec: Option<u64>,
+    uploaded_bytes: Option<u64>,
+    added_at: i64,
+}
+
+#[derive(Debug, Clone)]
+struct EvaluatedManagedTorrent {
+    torrent: TorrentView,
+    record: ManagedTorrentRecord,
+    category_adopted: bool,
+    metrics: DeletionMetrics,
+    result: Tri,
+    conditions: Vec<ConditionPreview>,
+}
+
+pub async fn downloader_status(
+    config: &AppConfig,
+    downloader_id: &str,
+) -> Result<DownloaderRuntimeStatus> {
+    let configured = configured_downloader(config, downloader_id)?;
+    let adapter = downloader(configured)?;
+    let info = adapter
+        .test_connection()
+        .await
+        .context("下载器连接测试失败")?;
+    Ok(DownloaderRuntimeStatus {
+        id: configured.id.clone(),
+        connected: true,
+        version: Some(info.version),
+        uploaded_bytes: info.uploaded_bytes,
+        free_space_bytes: Some(info.free_space_bytes),
+        error: None,
+    })
+}
+
+pub async fn test_site_connection(config: &AppConfig, site_id: &str) -> Result<()> {
+    let site = configured_site(config, site_id)?;
+    site_plugin(site)?
+        .test_connection()
+        .await
+        .context("站点连接测试失败")
+}
+
+pub async fn search_torrents(
+    config: &AppConfig,
+    database: &Database,
+    site_id: &str,
+    rule_id: Option<&str>,
+    keyword: Option<&str>,
+    page: u32,
+    page_size: u32,
+) -> Result<SearchResult> {
+    let site = enabled_site(config, site_id)?;
+    let rule = rule_id.map(|id| enabled_rule(config, id)).transpose()?;
+    if let Some(rule) = rule
+        && rule.site_account_id != site.id
+    {
+        bail!("所选规则不属于这个站点");
+    }
+    let plugin = site_plugin(site)?;
+    let SearchPage {
+        page,
+        total,
+        has_more,
+        torrents,
+    } = plugin
+        .search_page(keyword, page, page_size)
+        .await
+        .context("站点检索失败")?;
+    let mut evaluated = Vec::with_capacity(torrents.len());
+    for torrent in torrents {
+        evaluated.push(evaluate_with_history(database, site, rule, torrent).await?);
+    }
+    Ok(SearchResult {
+        page,
+        total,
+        has_more,
+        torrents: evaluated,
+    })
+}
+
+pub async fn submit_torrent(
+    config: &AppConfig,
+    database: &Database,
+    rule_id: &str,
+    torrent: NormalizedTorrent,
+) -> Result<SubmissionResult> {
+    if database.global_paused().await? {
+        return Ok(skipped(
+            "自动任务已因删除失败进入全局暂停，请先检查并手工恢复",
+        ));
+    }
+    let rule = enabled_rule(config, rule_id)?;
+    let site = enabled_site(config, &rule.site_account_id)?;
+    let downloader_config = enabled_downloader(config, &rule.downloader_id)?;
+    let evaluated = evaluate_with_history(database, site, Some(rule), torrent.clone()).await?;
+    if !evaluated.eligible {
+        return Ok(SubmissionResult {
+            added: false,
+            message: evaluated.rejection_reasons.join("；"),
+            infohash: None,
+        });
+    }
+
+    let downloader = downloader(downloader_config)?;
+    downloader
+        .apply_global_limits(
+            downloader_config.global_upload_limit_bytes_per_sec,
+            downloader_config.global_download_limit_bytes_per_sec,
+        )
+        .await
+        .context("无法应用下载器全局限速")?;
+    let free = downloader
+        .free_space()
+        .await
+        .context("无法读取下载器磁盘空间")?;
+    if free <= downloader_config.free_space_threshold_bytes {
+        return Ok(skipped("下载器剩余空间已达到阈值，已停止添加"));
+    }
+    let active = downloader
+        .list_managed()
+        .await
+        .context("无法读取下载器任务")?
+        .into_iter()
+        .filter(|item| !item.is_complete())
+        .count();
+    if active >= rule.max_concurrent_downloads as usize {
+        return Ok(skipped("未完成任务数已达到规则并发上限"));
+    }
+
+    let plugin = site_plugin(site)?;
+    let bytes = plugin
+        .fetch_torrent(&torrent.id)
+        .await
+        .context("下载种子文件失败")?;
+    let infohash = torrent_infohash(&bytes).context("种子文件解析失败")?;
+    if downloader
+        .find_by_infohash(&infohash)
+        .await
+        .context("提交前检查重复任务失败")?
+        .is_some()
+    {
+        return Ok(skipped(
+            "下载器中已存在相同 infohash；为避免接管非 pt-flow 任务，本次未提交",
+        ));
+    }
+    let free = downloader
+        .free_space()
+        .await
+        .context("提交前无法读取下载器磁盘空间")?;
+    if free <= downloader_config.free_space_threshold_bytes {
+        return Ok(skipped("提交前磁盘空间已达到阈值"));
+    }
+
+    let request = AddTorrentRequest {
+        torrent: bytes,
+        file_name: format!("{}-{}.torrent", site.plugin_id, torrent.id),
+        save_path: rule
+            .save_path
+            .as_deref()
+            .filter(|path| !path.trim().is_empty())
+            .unwrap_or(&downloader_config.default_path)
+            .to_owned(),
+        upload_limit: rule
+            .upload_limit_bytes_per_sec
+            .or(downloader_config.default_torrent_upload_limit_bytes_per_sec),
+        download_limit: rule
+            .download_limit_bytes_per_sec
+            .or(downloader_config.default_torrent_download_limit_bytes_per_sec),
+    };
+    let add_result = downloader.add_torrent(request).await;
+    let confirmed = match add_result {
+        Ok(returned_hash) => downloader
+            .find_by_infohash(&returned_hash)
+            .await
+            .context("提交结果复查失败")?
+            .is_some_and(|item| item.category == MANAGED_CATEGORY),
+        Err(error) => {
+            let found = downloader
+                .find_by_infohash(&infohash)
+                .await
+                .unwrap_or(None)
+                .is_some_and(|item| item.category == MANAGED_CATEGORY);
+            if !found {
+                let status = database
+                    .record_add_failure(
+                        &site.plugin_id,
+                        &torrent.id,
+                        &downloader_config.id,
+                        &rule.id,
+                        Some(&infohash),
+                        &error.to_string(),
+                    )
+                    .await?;
+                let suffix = if status.final_failed {
+                    "，已连续失败 3 次，后续自动扫描不再重试"
+                } else {
+                    "，下次扫描将继续重试"
+                };
+                bail!("提交下载器失败: {error}{suffix}");
+            }
+            true
+        }
+    };
+    if !confirmed {
+        let status = database
+            .record_add_failure(
+                &site.plugin_id,
+                &torrent.id,
+                &downloader_config.id,
+                &rule.id,
+                Some(&infohash),
+                "qBittorrent 接受了请求，但在 pt-flow 分类中未找到该任务",
+            )
+            .await?;
+        let suffix = if status.final_failed {
+            "，已停止自动重试"
+        } else {
+            ""
+        };
+        bail!("qBittorrent 未确认添加成功{suffix}");
+    }
+
+    let previous_attempts = database
+        .add_attempt_status(&site.plugin_id, &torrent.id)
+        .await?
+        .attempts;
+    database
+        .record_successful_add(
+            &downloader_config.id,
+            &infohash,
+            &site.plugin_id,
+            &torrent.id,
+            &rule.id,
+            previous_attempts.saturating_add(1),
+        )
+        .await
+        .context("下载器已添加任务，但写入管理记录失败")?;
+    database
+        .audit(
+            "info",
+            "scan",
+            Some(&downloader_config.id),
+            Some(&site.id),
+            Some(&infohash),
+            "种子已提交到下载器",
+            None,
+        )
+        .await?;
+    info!(rule_id = %rule.id, site_id = %site.id, downloader_id = %downloader_config.id, %infohash, "torrent added");
+    if let Err(error) = reclaim_downloader(config, database, &downloader_config.id).await {
+        warn!(downloader_id = %downloader_config.id, %error, "post-add space reclaim check failed");
+        let detail = serde_json::json!({ "error": format!("{error:#}") }).to_string();
+        let _ = database
+            .audit(
+                "error",
+                "reclaim",
+                Some(&downloader_config.id),
+                Some(&site.id),
+                Some(&infohash),
+                "添加后磁盘空间检查失败",
+                Some(&detail),
+            )
+            .await;
+    }
+    Ok(SubmissionResult {
+        added: true,
+        message: "已提交到下载器，并写入永久去重记录".to_owned(),
+        infohash: Some(infohash),
+    })
+}
+
+pub async fn scan_rule(
+    config: &AppConfig,
+    database: &Database,
+    rule_id: &str,
+) -> Result<ScanReport> {
+    if database.global_paused().await? {
+        return Ok(ScanReport::default());
+    }
+    let rule = enabled_rule(config, rule_id)?;
+    let site = enabled_site(config, &rule.site_account_id)?;
+    let downloader_config = enabled_downloader(config, &rule.downloader_id)?;
+    let downloader = downloader(downloader_config)?;
+    let free = downloader
+        .free_space()
+        .await
+        .context("自动扫描前无法读取下载器磁盘空间")?;
+    if free <= downloader_config.free_space_threshold_bytes {
+        let reclaim = reclaim_downloader(config, database, &downloader_config.id).await?;
+        if reclaim.global_paused
+            || reclaim.free_space_bytes <= downloader_config.free_space_threshold_bytes
+        {
+            return Ok(ScanReport::default());
+        }
+    }
+    let active = downloader
+        .list_managed()
+        .await
+        .context("自动扫描前无法读取下载器任务")?
+        .into_iter()
+        .filter(|item| !item.is_complete())
+        .count();
+    let available_slots = (rule.max_concurrent_downloads as usize).saturating_sub(active);
+    if available_slots == 0 {
+        return Ok(ScanReport::default());
+    }
+    let plugin = site_plugin(site)?;
+    let mut report = ScanReport::default();
+    let mut candidates = Vec::new();
+    let mut seen_candidates = HashSet::new();
+    for page in 1..=site.max_pages.max(1) {
+        let result = plugin
+            .search_page(None, page, 100)
+            .await
+            .context("自动检索失败")?;
+        report.inspected += result.torrents.len();
+        candidates.extend(
+            result
+                .torrents
+                .into_iter()
+                .filter(|torrent| seen_candidates.insert(torrent.id.clone())),
+        );
+        if !result.has_more {
+            break;
+        }
+        if site.request_interval_secs > 0 {
+            tokio::time::sleep(Duration::from_secs(site.request_interval_secs)).await;
+        }
+    }
+    candidates.sort_by_key(|torrent| std::cmp::Reverse(torrent.published_at.unwrap_or(i64::MIN)));
+    let mut attempted_submission = false;
+    for torrent in candidates {
+        let evaluated = evaluate_with_history(database, site, Some(rule), torrent.clone()).await?;
+        if !evaluated.eligible {
+            report.skipped += 1;
+            continue;
+        }
+        report.eligible += 1;
+        if attempted_submission && site.request_interval_secs > 0 {
+            tokio::time::sleep(Duration::from_secs(site.request_interval_secs)).await;
+        }
+        attempted_submission = true;
+        let torrent_id = torrent.id.clone();
+        match submit_torrent(config, database, rule_id, torrent).await {
+            Ok(result) if result.added => {
+                report.added += 1;
+                if report.added >= available_slots {
+                    break;
+                }
+            }
+            Ok(_) => report.skipped += 1,
+            Err(error) => {
+                report.failed += 1;
+                warn!(rule_id, %error, "automatic torrent submission failed");
+                let detail = serde_json::json!({
+                    "rule_id": rule.id,
+                    "site_torrent_id": torrent_id,
+                    "error": format!("{error:#}"),
+                })
+                .to_string();
+                let _ = database
+                    .audit(
+                        "error",
+                        "scan",
+                        Some(&rule.downloader_id),
+                        Some(&site.id),
+                        None,
+                        "候选种子提交失败",
+                        Some(&detail),
+                    )
+                    .await;
+            }
+        }
+    }
+    Ok(report)
+}
+
+pub async fn preview_deletion(
+    config: &AppConfig,
+    database: &Database,
+    policy_id: &str,
+) -> Result<DeletionPreview> {
+    let policy = config
+        .deletion_policies
+        .iter()
+        .find(|policy| policy.id == policy_id)
+        .ok_or_else(|| anyhow!("删除策略不存在"))?;
+    let downloader_config = enabled_downloader(config, &policy.downloader_id)?;
+    let downloader = downloader(downloader_config)?;
+    let free_space_bytes = downloader
+        .free_space()
+        .await
+        .context("无法读取下载器磁盘空间")?;
+    let mut evaluated = load_evaluated_managed(
+        database,
+        downloader_config,
+        downloader.as_ref(),
+        policy.expression.as_ref(),
+        utc_now_seconds(),
+        false,
+    )
+    .await?;
+    sort_evaluated(&mut evaluated, &policy.sort);
+    let candidate_count = evaluated
+        .iter()
+        .filter(|item| item.result.allows_delete())
+        .count();
+    let state = if free_space_bytes > downloader_config.free_space_threshold_bytes {
+        InstanceState::Normal
+    } else if candidate_count > 0 {
+        InstanceState::Reclaiming
+    } else {
+        InstanceState::WaitingNoCandidate
+    };
+    let managed_count = evaluated.len();
+    let torrents = evaluated
+        .into_iter()
+        .map(deletion_torrent_preview)
+        .collect();
+    Ok(DeletionPreview {
+        downloader_id: downloader_config.id.clone(),
+        state,
+        global_paused: database.global_paused().await?,
+        free_space_bytes,
+        threshold_bytes: downloader_config.free_space_threshold_bytes,
+        managed_count,
+        candidate_count,
+        torrents,
+    })
+}
+
+pub async fn reclaim_downloader(
+    config: &AppConfig,
+    database: &Database,
+    downloader_id: &str,
+) -> Result<ReclaimReport> {
+    let downloader_config = enabled_downloader(config, downloader_id)?;
+    if database.global_paused().await? {
+        return Ok(ReclaimReport {
+            downloader_id: downloader_config.id.clone(),
+            state: InstanceState::WaitingNoCandidate,
+            global_paused: true,
+            free_space_bytes: 0,
+            threshold_bytes: downloader_config.free_space_threshold_bytes,
+            candidate_count: 0,
+            deleted: 0,
+            failed: 0,
+        });
+    }
+    let policy = config.deletion_policies.iter().find(|policy| {
+        policy.downloader_id == downloader_id && policy.enabled && policy.expression.is_some()
+    });
+    let downloader = downloader(downloader_config)?;
+    reclaim_with_downloader(
+        config,
+        database,
+        downloader_config,
+        policy,
+        downloader.as_ref(),
+    )
+    .await
+}
+
+async fn reclaim_with_downloader(
+    config: &AppConfig,
+    database: &Database,
+    downloader_config: &DownloaderConfig,
+    policy: Option<&DeletionPolicyConfig>,
+    downloader: &dyn Downloader,
+) -> Result<ReclaimReport> {
+    if let Err(error) = downloader
+        .apply_global_limits(
+            downloader_config.global_upload_limit_bytes_per_sec,
+            downloader_config.global_download_limit_bytes_per_sec,
+        )
+        .await
+    {
+        warn!(downloader_id = %downloader_config.id, %error, "failed to apply global limits during reclaim check");
+    }
+    let mut free_space_bytes = downloader
+        .free_space()
+        .await
+        .context("磁盘回收前无法读取下载器空间")?;
+    let mut report = ReclaimReport {
+        downloader_id: downloader_config.id.clone(),
+        state: InstanceState::Normal,
+        global_paused: false,
+        free_space_bytes,
+        threshold_bytes: downloader_config.free_space_threshold_bytes,
+        candidate_count: 0,
+        deleted: 0,
+        failed: 0,
+    };
+    if free_space_bytes > downloader_config.free_space_threshold_bytes {
+        return Ok(report);
+    }
+
+    let Some(policy) = policy else {
+        report.state = InstanceState::WaitingNoCandidate;
+        return Ok(report);
+    };
+    let Some(expression) = policy.expression.as_ref() else {
+        report.state = InstanceState::WaitingNoCandidate;
+        return Ok(report);
+    };
+
+    let mut evaluated = load_evaluated_managed(
+        database,
+        downloader_config,
+        downloader,
+        Some(expression),
+        utc_now_seconds(),
+        true,
+    )
+    .await?;
+    evaluated.retain(|item| item.result.allows_delete());
+    sort_evaluated(&mut evaluated, &policy.sort);
+    report.candidate_count = evaluated.len();
+    if evaluated.is_empty() {
+        report.state = InstanceState::WaitingNoCandidate;
+        return Ok(report);
+    }
+    report.state = InstanceState::Reclaiming;
+
+    for candidate in evaluated {
+        if database.global_paused().await? {
+            report.global_paused = true;
+            break;
+        }
+        let Some(record) = database
+            .active_managed_torrent(&downloader_config.id, &candidate.torrent.hash)
+            .await?
+        else {
+            continue;
+        };
+        let Some(current) = downloader
+            .find_by_infohash(&candidate.torrent.hash)
+            .await
+            .context("删除前重新读取候选失败")?
+        else {
+            continue;
+        };
+        if current.category != MANAGED_CATEGORY {
+            continue;
+        }
+        let metrics = deletion_metrics(&current, &record);
+        let mut conditions = Vec::new();
+        if !evaluate_expression(expression, &metrics, utc_now_seconds(), &mut conditions)
+            .allows_delete()
+        {
+            continue;
+        }
+
+        let delete_result = downloader.delete_with_data(&current.hash).await;
+        let confirmation = downloader.find_by_infohash(&current.hash).await;
+        let outcome = match (delete_result, confirmation) {
+            (_, Ok(None)) => Ok(()),
+            (Ok(()), Ok(Some(_))) => Err("下载器接受了删除请求，但任务仍然存在".to_owned()),
+            (Err(error), Ok(Some(_))) => Err(error.to_string()),
+            (Ok(()), Err(error)) => Err(format!("删除结果无法确认: {error}")),
+            (Err(delete_error), Err(confirm_error)) => Err(format!(
+                "删除请求失败且结果无法确认: {delete_error}; {confirm_error}"
+            )),
+        };
+
+        match outcome {
+            Ok(()) => {
+                database
+                    .mark_managed_deleted(&downloader_config.id, &current.hash)
+                    .await?;
+                database
+                    .audit(
+                        "info",
+                        "reclaim",
+                        Some(&downloader_config.id),
+                        None,
+                        Some(&current.hash),
+                        "已删除下载任务和数据",
+                        None,
+                    )
+                    .await?;
+                report.deleted += 1;
+                info!(downloader_id = %downloader_config.id, infohash = %current.hash, "torrent and data deleted");
+            }
+            Err(reason) => {
+                report.failed += 1;
+                let failure_count = database
+                    .record_delete_failure(&downloader_config.id, &current.hash, &reason)
+                    .await?;
+                let detail = serde_json::json!({
+                    "reason": reason,
+                    "rolling_24h_failures": failure_count,
+                })
+                .to_string();
+                database
+                    .audit(
+                        "error",
+                        "reclaim",
+                        Some(&downloader_config.id),
+                        None,
+                        Some(&current.hash),
+                        "删除下载任务和数据失败",
+                        Some(&detail),
+                    )
+                    .await?;
+                warn!(downloader_id = %downloader_config.id, infohash = %current.hash, failure_count, "torrent deletion failed");
+                if failure_count >= 3 {
+                    database.set_global_paused(true).await?;
+                    database
+                        .audit(
+                            "error",
+                            "reclaim",
+                            Some(&downloader_config.id),
+                            None,
+                            Some(&current.hash),
+                            "删除失败达到 3 次，所有自动任务已全局暂停",
+                            Some(&detail),
+                        )
+                        .await?;
+                    report.global_paused = true;
+                    break;
+                }
+            }
+        }
+
+        if config.system.deletion_attempt_interval_secs > 0 {
+            tokio::time::sleep(Duration::from_secs(
+                config.system.deletion_attempt_interval_secs,
+            ))
+            .await;
+        }
+        free_space_bytes = downloader
+            .free_space()
+            .await
+            .context("删除候选后无法重新读取下载器空间")?;
+        report.free_space_bytes = free_space_bytes;
+        if free_space_bytes > downloader_config.free_space_threshold_bytes {
+            report.state = InstanceState::Normal;
+            return Ok(report);
+        }
+    }
+
+    if !report.global_paused {
+        report.state = InstanceState::WaitingNoCandidate;
+    }
+    Ok(report)
+}
+
+async fn load_evaluated_managed(
+    database: &Database,
+    downloader_config: &DownloaderConfig,
+    downloader: &dyn Downloader,
+    expression: Option<&ExpressionConfig>,
+    now: i64,
+    adopt_missing: bool,
+) -> Result<Vec<EvaluatedManagedTorrent>> {
+    let records = database
+        .active_managed_torrents(&downloader_config.id)
+        .await?
+        .into_iter()
+        .map(|record| (record.infohash.to_ascii_lowercase(), record))
+        .collect::<HashMap<_, _>>();
+    let torrents = downloader
+        .list_managed()
+        .await
+        .context("无法读取 pt-flow 分类任务")?;
+    let mut evaluated = Vec::new();
+    let mut seen = HashSet::new();
+    for mut torrent in torrents {
+        if torrent.category != MANAGED_CATEGORY {
+            continue;
+        }
+        let Some(normalized_hash) = normalized_infohash(&torrent.hash) else {
+            continue;
+        };
+        if !seen.insert(normalized_hash.clone()) {
+            continue;
+        }
+        torrent.hash = normalized_hash.clone();
+        let record = if let Some(record) = records.get(&normalized_hash).cloned() {
+            record
+        } else if adopt_missing {
+            database
+                .adopt_category_torrent(
+                    &downloader_config.id,
+                    &normalized_hash,
+                    MANUAL_CATEGORY_SITE_PLUGIN_ID,
+                    &format!("qb:{normalized_hash}"),
+                    MANUAL_CATEGORY_RULE_ID,
+                    torrent.added_at().unwrap_or(now),
+                )
+                .await?
+        } else {
+            ManagedTorrentRecord {
+                downloader_id: downloader_config.id.clone(),
+                infohash: normalized_hash.clone(),
+                site_plugin_id: MANUAL_CATEGORY_SITE_PLUGIN_ID.to_owned(),
+                site_torrent_id: format!("qb:{normalized_hash}"),
+                rule_id: MANUAL_CATEGORY_RULE_ID.to_owned(),
+                added_at: torrent.added_at().unwrap_or(now),
+                first_seen_complete_at: None,
+                state: "active".to_owned(),
+            }
+        };
+        let category_adopted = record.site_plugin_id == MANUAL_CATEGORY_SITE_PLUGIN_ID;
+        let metrics = deletion_metrics(&torrent, &record);
+        let mut conditions = Vec::new();
+        let result = expression.map_or(Tri::Unknown, |expression| {
+            evaluate_expression(expression, &metrics, now, &mut conditions)
+        });
+        evaluated.push(EvaluatedManagedTorrent {
+            torrent,
+            record,
+            category_adopted,
+            metrics,
+            result,
+            conditions,
+        });
+    }
+    Ok(evaluated)
+}
+
+fn normalized_infohash(value: &str) -> Option<String> {
+    (value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| value.to_ascii_lowercase())
+}
+
+fn deletion_metrics(torrent: &TorrentView, record: &ManagedTorrentRecord) -> DeletionMetrics {
+    DeletionMetrics {
+        size_bytes: (torrent.size > 0).then_some(torrent.size),
+        is_complete: (torrent.size > 0).then(|| torrent.is_complete()),
+        completed_at: torrent.completed_at().or(record.first_seen_complete_at),
+        seeding_time_secs: torrent.seeding_time_secs(),
+        ratio: torrent.normalized_ratio(),
+        upload_speed_bytes_per_sec: torrent.upload_speed_bytes_per_sec(),
+        uploaded_bytes: torrent.uploaded_bytes(),
+        added_at: record.added_at,
+    }
+}
+
+fn evaluate_expression(
+    expression: &ExpressionConfig,
+    metrics: &DeletionMetrics,
+    now: i64,
+    conditions: &mut Vec<ConditionPreview>,
+) -> Tri {
+    match expression {
+        ExpressionConfig::Group { operator, children } => {
+            if children.is_empty() {
+                return Tri::Unknown;
+            }
+            let results = children
+                .iter()
+                .map(|child| evaluate_expression(child, metrics, now, conditions));
+            match operator {
+                GroupOperator::And => Tri::all(results),
+                GroupOperator::Or => Tri::any(results),
+            }
+        }
+        ExpressionConfig::Condition {
+            field,
+            operator,
+            value,
+        } => {
+            let (result, actual, missing) =
+                evaluate_condition(*field, *operator, value, metrics, now);
+            conditions.push(ConditionPreview {
+                field: *field,
+                result,
+                actual,
+                missing,
+            });
+            result
+        }
+    }
+}
+
+fn evaluate_condition(
+    field: ConditionField,
+    operator: ConditionOperator,
+    value: &ConditionValue,
+    metrics: &DeletionMetrics,
+    now: i64,
+) -> (Tri, String, bool) {
+    if field == ConditionField::IsComplete {
+        let Some(actual) = metrics.is_complete else {
+            return (Tri::Unknown, "数据不可用".to_owned(), true);
+        };
+        let result = match (operator, value) {
+            (ConditionOperator::Is, ConditionValue::Boolean { value }) => {
+                Tri::from(actual == *value)
+            }
+            _ => Tri::Unknown,
+        };
+        return (result, if actual { "是" } else { "否" }.to_owned(), false);
+    }
+
+    if field == ConditionField::SeedingTime {
+        let natural = metrics.completed_at.and_then(|completed| {
+            now.checked_sub(completed)
+                .filter(|elapsed| *elapsed >= 0)
+                .and_then(|elapsed| u64::try_from(elapsed).ok())
+        });
+        let actual = metrics.seeding_time_secs;
+        let display = format!(
+            "自然经过: {}; 实际做种: {}",
+            natural.map_or_else(|| "不可用".to_owned(), |value| format!("{value} 秒")),
+            actual.map_or_else(|| "不可用".to_owned(), |value| format!("{value} 秒"))
+        );
+        let (Some(natural), Some(actual)) = (natural, actual) else {
+            return (Tri::Unknown, display, true);
+        };
+        return (
+            compare_number(natural as f64, operator, value).and(compare_number(
+                actual as f64,
+                operator,
+                value,
+            )),
+            display,
+            false,
+        );
+    }
+
+    let actual = match field {
+        ConditionField::Size => metrics.size_bytes.map(|value| value as f64),
+        ConditionField::Ratio => metrics.ratio,
+        ConditionField::UploadSpeed => metrics.upload_speed_bytes_per_sec.map(|value| value as f64),
+        ConditionField::UploadedBytes => metrics.uploaded_bytes.map(|value| value as f64),
+        ConditionField::SeedingTime | ConditionField::IsComplete => unreachable!(),
+    };
+    let Some(actual) = actual else {
+        return (Tri::Unknown, "数据不可用".to_owned(), true);
+    };
+    let display = if field == ConditionField::Ratio && actual.is_infinite() {
+        "∞".to_owned()
+    } else {
+        actual.to_string()
+    };
+    (compare_number(actual, operator, value), display, false)
+}
+
+fn compare_number(actual: f64, operator: ConditionOperator, value: &ConditionValue) -> Tri {
+    let matched = match (operator, value) {
+        (ConditionOperator::GreaterThan, ConditionValue::Number { value }) => actual > *value,
+        (ConditionOperator::GreaterThanOrEqual, ConditionValue::Number { value }) => {
+            actual >= *value
+        }
+        (ConditionOperator::LessThan, ConditionValue::Number { value }) => actual < *value,
+        (ConditionOperator::LessThanOrEqual, ConditionValue::Number { value }) => actual <= *value,
+        (ConditionOperator::InsideClosedRange, ConditionValue::Range { min, max }) => {
+            actual >= *min && actual <= *max
+        }
+        (ConditionOperator::OutsideClosedRange, ConditionValue::Range { min, max }) => {
+            actual < *min || actual > *max
+        }
+        _ => return Tri::Unknown,
+    };
+    Tri::from(matched)
+}
+
+fn sort_evaluated(items: &mut [EvaluatedManagedTorrent], sort: &[SortConfig]) {
+    items.sort_by(|left, right| {
+        right
+            .result
+            .allows_delete()
+            .cmp(&left.result.allows_delete())
+            .then_with(|| {
+                sort.iter()
+                    .map(|level| compare_sort_level(left, right, level))
+                    .find(|ordering| *ordering != Ordering::Equal)
+                    .unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| {
+                left.torrent
+                    .hash
+                    .to_ascii_lowercase()
+                    .cmp(&right.torrent.hash.to_ascii_lowercase())
+            })
+    });
+}
+
+fn compare_sort_level(
+    left: &EvaluatedManagedTorrent,
+    right: &EvaluatedManagedTorrent,
+    sort: &SortConfig,
+) -> Ordering {
+    let value = |item: &EvaluatedManagedTorrent| match sort.field {
+        SortField::SeedingTime => item.metrics.seeding_time_secs.map(|value| value as f64),
+        SortField::Size => item.metrics.size_bytes.map(|value| value as f64),
+        SortField::Ratio => item.metrics.ratio,
+        SortField::UploadSpeed => item
+            .metrics
+            .upload_speed_bytes_per_sec
+            .map(|value| value as f64),
+        SortField::UploadedBytes => item.metrics.uploaded_bytes.map(|value| value as f64),
+        SortField::CompletedAt => item.metrics.completed_at.map(|value| value as f64),
+        SortField::AddedAt => Some(item.metrics.added_at as f64),
+    };
+    match (value(left), value(right)) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(left), Some(right)) => {
+            let ordering = left.partial_cmp(&right).unwrap_or(Ordering::Equal);
+            match sort.direction {
+                pt_flow_config::SortDirection::Asc => ordering,
+                pt_flow_config::SortDirection::Desc => ordering.reverse(),
+            }
+        }
+    }
+}
+
+fn deletion_torrent_preview(item: EvaluatedManagedTorrent) -> DeletionTorrentPreview {
+    DeletionTorrentPreview {
+        infohash: item.torrent.hash,
+        name: item.torrent.name,
+        category_adopted: item.category_adopted,
+        size_bytes: item.metrics.size_bytes,
+        is_complete: item.metrics.is_complete,
+        completed_at: item.metrics.completed_at,
+        seeding_time_secs: item.metrics.seeding_time_secs,
+        ratio: item.metrics.ratio.map(|value| {
+            if value.is_infinite() {
+                "∞".to_owned()
+            } else {
+                value.to_string()
+            }
+        }),
+        upload_speed_bytes_per_sec: item.metrics.upload_speed_bytes_per_sec,
+        uploaded_bytes: item.metrics.uploaded_bytes,
+        added_at: item.record.added_at,
+        expression_result: item.result,
+        eligible: item.result.allows_delete(),
+        conditions: item.conditions,
+    }
+}
+
+async fn evaluate_with_history(
+    database: &Database,
+    site: &SiteAccountConfig,
+    rule: Option<&DownloadRuleConfig>,
+    torrent: NormalizedTorrent,
+) -> Result<EvaluatedTorrent> {
+    let downloaded = database
+        .was_site_torrent_downloaded(&site.plugin_id, &torrent.id)
+        .await?;
+    let attempt = database
+        .add_attempt_status(&site.plugin_id, &torrent.id)
+        .await?;
+    let mut rejection_reasons = evaluate(rule, &torrent, utc_now_seconds());
+    if downloaded {
+        rejection_reasons.push("已成功下载过（永久去重）".to_owned());
+    }
+    if attempt.final_failed {
+        rejection_reasons.push("提交已失败 3 次，自动重试已停止".to_owned());
+    }
+    Ok(EvaluatedTorrent {
+        eligible: rejection_reasons.is_empty(),
+        rejection_reasons,
+        downloaded,
+        final_failed: attempt.final_failed,
+        torrent,
+    })
+}
+
+pub fn evaluate(
+    rule: Option<&DownloadRuleConfig>,
+    torrent: &NormalizedTorrent,
+    now: i64,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if !torrent.promo.is_free() {
+        reasons.push("不是 Free 或 2xFree".to_owned());
+    }
+    let Some(rule) = rule else {
+        return reasons;
+    };
+    let promo_ok = torrent
+        .promo_ends_at
+        .and_then(|end| end.checked_sub(now))
+        .is_some_and(|remaining| remaining >= rule.min_promo_remaining_secs as i64);
+    let age_ok = torrent
+        .published_at
+        .and_then(|published| now.checked_sub(published))
+        .is_some_and(|age| age >= 0 && age <= rule.max_publish_age_secs as i64);
+    if !promo_ok && !age_ok {
+        reasons.push("免费剩余时间和发布时间均未达到规则要求".to_owned());
+    }
+    if let Some(min) = rule.min_size_bytes
+        && torrent.size_bytes < min
+    {
+        reasons.push("体积小于规则下限".to_owned());
+    }
+    if let Some(max) = rule.max_size_bytes
+        && torrent.size_bytes > max
+    {
+        reasons.push("体积大于规则上限".to_owned());
+    }
+    if rule.exclude_hit_and_run && torrent.hit_and_run {
+        reasons.push("规则排除 H&R 种子".to_owned());
+    }
+    reasons
+}
+
+fn enabled_site<'a>(config: &'a AppConfig, id: &str) -> Result<&'a SiteAccountConfig> {
+    configured_site(config, id).and_then(|site| {
+        if site.enabled {
+            Ok(site)
+        } else {
+            Err(anyhow!("站点账号未启用"))
+        }
+    })
+}
+
+fn configured_site<'a>(config: &'a AppConfig, id: &str) -> Result<&'a SiteAccountConfig> {
+    config
+        .sites
+        .iter()
+        .find(|site| site.id == id)
+        .ok_or_else(|| anyhow!("站点账号不存在"))
+}
+
+fn enabled_downloader<'a>(config: &'a AppConfig, id: &str) -> Result<&'a DownloaderConfig> {
+    configured_downloader(config, id).and_then(|item| {
+        if item.enabled {
+            Ok(item)
+        } else {
+            Err(anyhow!("下载器未启用"))
+        }
+    })
+}
+
+fn configured_downloader<'a>(config: &'a AppConfig, id: &str) -> Result<&'a DownloaderConfig> {
+    config
+        .downloaders
+        .iter()
+        .find(|item| item.id == id)
+        .ok_or_else(|| anyhow!("下载器不存在"))
+}
+
+fn enabled_rule<'a>(config: &'a AppConfig, id: &str) -> Result<&'a DownloadRuleConfig> {
+    config
+        .download_rules
+        .iter()
+        .find(|rule| rule.id == id)
+        .ok_or_else(|| anyhow!("自动下载规则不存在"))
+        .and_then(|rule| {
+            if rule.enabled {
+                Ok(rule)
+            } else {
+                Err(anyhow!("自动下载规则未启用"))
+            }
+        })
+}
+
+fn site_plugin(site: &SiteAccountConfig) -> Result<Box<dyn SitePlugin>> {
+    match site.plugin_id.as_str() {
+        "mteam" => Ok(Box::new(MTeamPlugin::new(
+            site.base_url.clone(),
+            site.credentials.get("token").cloned().unwrap_or_default(),
+        )?)),
+        "carpt" => Ok(Box::new(CarptPlugin::new(
+            site.base_url.clone(),
+            site.credentials.get("cookie").cloned().unwrap_or_default(),
+            site.request_interval_secs,
+        )?)),
+        other => bail!("站点类型 {other} 尚未实现，当前不会执行自动下载"),
+    }
+}
+
+fn downloader(config: &DownloaderConfig) -> Result<Box<dyn Downloader>> {
+    match config.kind {
+        DownloaderKind::Qbittorrent => Ok(Box::new(QbittorrentAdapter::new(
+            config.base_url.clone(),
+            config.username.clone(),
+            config.password.clone(),
+        )?)),
+        DownloaderKind::Transmission => bail!("Transmission 适配器尚未实现，当前不会提交种子"),
+        DownloaderKind::Rutorrent => bail!("ruTorrent 适配器尚未实现，当前不会提交种子"),
+    }
+}
+
+fn skipped(message: &str) -> SubmissionResult {
+    SubmissionResult {
+        added: false,
+        message: message.to_owned(),
+        infohash: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+    };
+
+    use super::*;
+    use async_trait::async_trait;
+    use pt_flow_config::{
+        ConditionOperator, ConditionValue, DeletionPolicyConfig, DownloaderKind, ExpressionConfig,
+        SortDirection,
+    };
+    use pt_flow_downloader::{DownloaderError, DownloaderInfo};
+    use pt_flow_site::PromoKind;
+    use url::Url;
+
+    #[derive(Clone)]
+    struct MockDownloader {
+        free: Arc<Mutex<VecDeque<u64>>>,
+        torrents: Arc<Mutex<Vec<TorrentView>>>,
+        deleted: Arc<Mutex<Vec<String>>>,
+        fail_delete: bool,
+    }
+
+    impl MockDownloader {
+        fn new(free: impl IntoIterator<Item = u64>, torrents: Vec<TorrentView>) -> Self {
+            Self {
+                free: Arc::new(Mutex::new(free.into_iter().collect())),
+                torrents: Arc::new(Mutex::new(torrents)),
+                deleted: Arc::new(Mutex::new(Vec::new())),
+                fail_delete: false,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Downloader for MockDownloader {
+        async fn test_connection(&self) -> Result<DownloaderInfo, DownloaderError> {
+            Ok(DownloaderInfo {
+                version: "test".to_owned(),
+                free_space_bytes: self.free_space().await?,
+                uploaded_bytes: None,
+            })
+        }
+
+        async fn free_space(&self) -> Result<u64, DownloaderError> {
+            let mut free = self.free.lock().unwrap();
+            if free.len() > 1 {
+                Ok(free.pop_front().unwrap())
+            } else {
+                free.front()
+                    .copied()
+                    .ok_or(DownloaderError::SpaceUnavailable)
+            }
+        }
+
+        async fn add_torrent(
+            &self,
+            _request: AddTorrentRequest,
+        ) -> Result<String, DownloaderError> {
+            Err(DownloaderError::Api("not used".to_owned()))
+        }
+
+        async fn list_managed(&self) -> Result<Vec<TorrentView>, DownloaderError> {
+            Ok(self.torrents.lock().unwrap().clone())
+        }
+
+        async fn find_by_infohash(
+            &self,
+            infohash: &str,
+        ) -> Result<Option<TorrentView>, DownloaderError> {
+            Ok(self
+                .torrents
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|item| item.hash.eq_ignore_ascii_case(infohash))
+                .cloned())
+        }
+
+        async fn delete_with_data(&self, infohash: &str) -> Result<(), DownloaderError> {
+            self.deleted.lock().unwrap().push(infohash.to_owned());
+            if self.fail_delete {
+                return Err(DownloaderError::Api("injected failure".to_owned()));
+            }
+            self.torrents
+                .lock()
+                .unwrap()
+                .retain(|item| !item.hash.eq_ignore_ascii_case(infohash));
+            Ok(())
+        }
+
+        async fn apply_global_limits(
+            &self,
+            _upload_limit: Option<u64>,
+            _download_limit: Option<u64>,
+        ) -> Result<(), DownloaderError> {
+            Ok(())
+        }
+    }
+
+    fn downloader_config() -> DownloaderConfig {
+        DownloaderConfig {
+            id: "d".to_owned(),
+            name: "d".to_owned(),
+            kind: DownloaderKind::Qbittorrent,
+            base_url: Url::parse("http://127.0.0.1:1").unwrap(),
+            username: String::new(),
+            password: String::new(),
+            default_path: "/downloads".to_owned(),
+            free_space_threshold_bytes: 100,
+            global_upload_limit_bytes_per_sec: None,
+            global_download_limit_bytes_per_sec: None,
+            default_torrent_upload_limit_bytes_per_sec: None,
+            default_torrent_download_limit_bytes_per_sec: None,
+            enabled: true,
+        }
+    }
+
+    fn deletion_policy() -> DeletionPolicyConfig {
+        DeletionPolicyConfig {
+            id: "p".to_owned(),
+            downloader_id: "d".to_owned(),
+            enabled: true,
+            expression: Some(ExpressionConfig::Condition {
+                field: ConditionField::SeedingTime,
+                operator: ConditionOperator::GreaterThan,
+                value: ConditionValue::Number { value: 10.0 },
+            }),
+            sort: vec![SortConfig {
+                field: SortField::SeedingTime,
+                direction: SortDirection::Desc,
+            }],
+        }
+    }
+
+    fn managed_view(hash: &str) -> TorrentView {
+        TorrentView {
+            hash: hash.to_owned(),
+            name: "managed".to_owned(),
+            size: 10,
+            downloaded: 10,
+            progress: Some(1.0),
+            category: MANAGED_CATEGORY.to_owned(),
+            completion_on: Some(utc_now_seconds() - 100),
+            seeding_time: Some(100),
+            ratio: Some(-1.0),
+            upspeed: Some(0),
+            uploaded: Some(100),
+            added_on: Some(utc_now_seconds() - 200),
+        }
+    }
+
+    async fn test_database(label: &str) -> (Database, std::path::PathBuf) {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "pt-flow-engine-{label}-{}-{sequence}.sqlite",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_file(&path).await;
+        (Database::connect(&path).await.unwrap(), path)
+    }
+
+    async fn close_test_database(database: Database, path: std::path::PathBuf) {
+        database.pool().close().await;
+        let _ = tokio::fs::remove_file(&path).await;
+        let _ = tokio::fs::remove_file(path.with_extension("sqlite-wal")).await;
+        let _ = tokio::fs::remove_file(path.with_extension("sqlite-shm")).await;
+    }
+
+    fn torrent() -> NormalizedTorrent {
+        NormalizedTorrent {
+            id: "1".to_owned(),
+            title: "test".to_owned(),
+            subtitle: None,
+            size_bytes: 10,
+            published_at: Some(900),
+            promo: PromoKind::Free,
+            promo_ends_at: None,
+            hit_and_run: false,
+            seeders: None,
+            leechers: None,
+            completed: None,
+        }
+    }
+
+    fn rule() -> DownloadRuleConfig {
+        DownloadRuleConfig {
+            id: "r".to_owned(),
+            name: "r".to_owned(),
+            downloader_id: "d".to_owned(),
+            site_account_id: "s".to_owned(),
+            enabled: true,
+            scan_interval_secs: 180,
+            max_publish_age_secs: 200,
+            min_promo_remaining_secs: 500,
+            min_size_bytes: None,
+            max_size_bytes: None,
+            exclude_hit_and_run: true,
+            max_concurrent_downloads: 3,
+            save_path: None,
+            upload_limit_bytes_per_sec: None,
+            download_limit_bytes_per_sec: None,
+        }
+    }
+
+    #[test]
+    fn age_or_promotion_remaining_can_pass() {
+        assert!(evaluate(Some(&rule()), &torrent(), 1000).is_empty());
+        let mut old = torrent();
+        old.published_at = Some(100);
+        old.promo_ends_at = Some(1600);
+        assert!(evaluate(Some(&rule()), &old, 1000).is_empty());
+    }
+
+    #[test]
+    fn both_unknown_rejects_automatic_download() {
+        let mut item = torrent();
+        item.published_at = None;
+        assert_eq!(evaluate(Some(&rule()), &item, 1000).len(), 1);
+    }
+
+    #[test]
+    fn seeding_time_requires_natural_and_actual_time() {
+        let expression = deletion_policy().expression.unwrap();
+        let mut conditions = Vec::new();
+        let metrics = DeletionMetrics {
+            size_bytes: Some(1),
+            is_complete: Some(true),
+            completed_at: Some(900),
+            seeding_time_secs: Some(5),
+            ratio: Some(f64::INFINITY),
+            upload_speed_bytes_per_sec: Some(0),
+            uploaded_bytes: Some(0),
+            added_at: 800,
+        };
+        assert_eq!(
+            evaluate_expression(&expression, &metrics, 1000, &mut conditions),
+            Tri::False
+        );
+        assert_eq!(conditions.len(), 1);
+    }
+
+    #[test]
+    fn missing_metric_never_becomes_a_delete_candidate() {
+        let expression = deletion_policy().expression.unwrap();
+        let mut conditions = Vec::new();
+        let metrics = DeletionMetrics {
+            size_bytes: Some(1),
+            is_complete: Some(true),
+            completed_at: Some(900),
+            seeding_time_secs: None,
+            ratio: None,
+            upload_speed_bytes_per_sec: None,
+            uploaded_bytes: None,
+            added_at: 800,
+        };
+        assert_eq!(
+            evaluate_expression(&expression, &metrics, 1000, &mut conditions),
+            Tri::Unknown
+        );
+        assert!(conditions[0].missing);
+    }
+
+    #[tokio::test]
+    async fn reclaim_deletes_existing_database_owned_torrent_and_stops_above_threshold() {
+        let (database, path) = test_database("reclaim").await;
+        let hash = "0123456789012345678901234567890123456789";
+        database
+            .record_successful_add("d", hash, "site", "torrent", "rule", 1)
+            .await
+            .unwrap();
+        let mock = MockDownloader::new([50, 150], vec![managed_view(hash)]);
+        let mut config = AppConfig::default();
+        config.system.deletion_attempt_interval_secs = 0;
+        let downloader_config = downloader_config();
+        let policy = deletion_policy();
+        let report =
+            reclaim_with_downloader(&config, &database, &downloader_config, Some(&policy), &mock)
+                .await
+                .unwrap();
+        assert_eq!(report.deleted, 1);
+        assert_eq!(report.state, InstanceState::Normal);
+        assert_eq!(mock.deleted.lock().unwrap().as_slice(), &[hash]);
+        assert!(
+            database
+                .active_managed_torrent("d", hash)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        close_test_database(database, path).await;
+    }
+
+    #[tokio::test]
+    async fn reclaim_adopts_and_deletes_manually_categorized_torrent() {
+        let (database, path) = test_database("manual-reclaim").await;
+        let hash = "1234567890abcdef1234567890abcdef12345678";
+        let mock = MockDownloader::new([50, 150], vec![managed_view(hash)]);
+        let mut config = AppConfig::default();
+        config.system.deletion_attempt_interval_secs = 0;
+
+        let report = reclaim_with_downloader(
+            &config,
+            &database,
+            &downloader_config(),
+            Some(&deletion_policy()),
+            &mock,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.candidate_count, 1);
+        assert_eq!(report.deleted, 1);
+        assert_eq!(mock.deleted.lock().unwrap().as_slice(), &[hash]);
+        assert!(
+            database
+                .active_managed_torrent("d", hash)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        close_test_database(database, path).await;
+    }
+
+    #[tokio::test]
+    async fn deletion_preview_includes_manual_category_without_adopting_it() {
+        let (database, path) = test_database("manual-preview").await;
+        let hash = "234567890abcdef1234567890abcdef123456789";
+        let mock = MockDownloader::new([150], vec![managed_view(hash)]);
+        let expression = deletion_policy().expression.unwrap();
+
+        let evaluated = load_evaluated_managed(
+            &database,
+            &downloader_config(),
+            &mock,
+            Some(&expression),
+            utc_now_seconds(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(evaluated.len(), 1);
+        assert!(evaluated[0].category_adopted);
+        assert!(evaluated[0].result.allows_delete());
+        assert!(
+            database
+                .active_managed_torrent("d", hash)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(mock.deleted.lock().unwrap().is_empty());
+        close_test_database(database, path).await;
+    }
+
+    #[tokio::test]
+    async fn reclaim_never_adopts_or_deletes_torrent_outside_managed_category() {
+        let (database, path) = test_database("outside-category").await;
+        let hash = "34567890abcdef1234567890abcdef1234567890";
+        let mut outside = managed_view(hash);
+        outside.category = "other".to_owned();
+        let mock = MockDownloader::new([50], vec![outside]);
+        let mut config = AppConfig::default();
+        config.system.deletion_attempt_interval_secs = 0;
+
+        let report = reclaim_with_downloader(
+            &config,
+            &database,
+            &downloader_config(),
+            Some(&deletion_policy()),
+            &mock,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.candidate_count, 0);
+        assert_eq!(report.deleted, 0);
+        assert!(mock.deleted.lock().unwrap().is_empty());
+        assert!(
+            database
+                .active_managed_torrent("d", hash)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        close_test_database(database, path).await;
+    }
+
+    #[tokio::test]
+    async fn third_real_delete_failure_persists_global_pause() {
+        let (database, path) = test_database("pause").await;
+        let hash = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+        database
+            .record_successful_add("d", hash, "site", "torrent", "rule", 1)
+            .await
+            .unwrap();
+        database
+            .record_delete_failure("d", hash, "first")
+            .await
+            .unwrap();
+        database
+            .record_delete_failure("d", hash, "second")
+            .await
+            .unwrap();
+        let mut mock = MockDownloader::new([50], vec![managed_view(hash)]);
+        mock.fail_delete = true;
+        let mut config = AppConfig::default();
+        config.system.deletion_attempt_interval_secs = 0;
+        let report = reclaim_with_downloader(
+            &config,
+            &database,
+            &downloader_config(),
+            Some(&deletion_policy()),
+            &mock,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.failed, 1);
+        assert!(report.global_paused);
+        assert!(database.global_paused().await.unwrap());
+        close_test_database(database, path).await;
+    }
+}

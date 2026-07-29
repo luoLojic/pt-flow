@@ -1,0 +1,14 @@
+/target/
+/frontend/node_modules/
+/frontend/dist/
+/.npm-cache/
+/data/
+.env
+.env.*
+!.env.example
+/config.json
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.tmp

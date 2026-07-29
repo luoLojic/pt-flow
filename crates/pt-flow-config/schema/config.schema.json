@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pt-flow.local/schema/config-v1.json",
+  "title": "pt-flow config v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "system", "sites", "downloaders", "download_rules", "deletion_policies"],
+  "properties": {
+    "version": { "const": 1 },
+    "system": { "$ref": "#/$defs/system" },
+    "sites": { "type": "array", "items": { "$ref": "#/$defs/site" } },
+    "downloaders": { "type": "array", "items": { "$ref": "#/$defs/downloader" } },
+    "download_rules": { "type": "array", "items": { "$ref": "#/$defs/downloadRule" } },
+    "deletion_policies": { "type": "array", "items": { "$ref": "#/$defs/deletionPolicy" } }
+  },
+  "$defs": {
+    "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "nonEmpty": { "type": "string", "minLength": 1 },
+    "optionalUnsigned": { "type": ["integer", "null"], "minimum": 0 },
+    "system": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["timezone", "auto_tasks_enabled", "web_bind", "web_port", "reconnect_interval_secs", "deletion_retry_interval_secs", "deletion_attempt_interval_secs"],
+      "properties": {
+        "timezone": { "$ref": "#/$defs/nonEmpty" },
+        "auto_tasks_enabled": { "type": "boolean" },
+        "web_bind": { "$ref": "#/$defs/nonEmpty" },
+        "web_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "reconnect_interval_secs": { "type": "integer", "minimum": 1 },
+        "deletion_retry_interval_secs": { "type": "integer", "minimum": 1 },
+        "deletion_attempt_interval_secs": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "site": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "plugin_id", "base_url", "enabled", "credentials", "max_pages", "request_interval_secs"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" }, "name": { "$ref": "#/$defs/nonEmpty" },
+        "plugin_id": { "$ref": "#/$defs/id" }, "base_url": { "type": "string", "format": "uri" },
+        "enabled": { "type": "boolean" },
+        "credentials": { "type": "object", "additionalProperties": { "type": "string" } },
+        "max_pages": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "request_interval_secs": { "type": "integer", "minimum": 0, "maximum": 3600 }
+      }
+    },
+    "downloader": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "name", "kind", "base_url", "username", "password", "default_path", "free_space_threshold_bytes", "global_upload_limit_bytes_per_sec", "global_download_limit_bytes_per_sec", "default_torrent_upload_limit_bytes_per_sec", "default_torrent_download_limit_bytes_per_sec", "enabled"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" }, "name": { "$ref": "#/$defs/nonEmpty" },
+        "kind": { "enum": ["qbittorrent", "transmission", "rutorrent"] },
+        "base_url": { "type": "string", "format": "uri" }, "username": { "type": "string" },
+        "password": { "type": "string" }, "default_path": { "$ref": "#/$defs/nonEmpty" },
+        "free_space_threshold_bytes": { "type": "integer", "minimum": 1 },
+        "global_upload_limit_bytes_per_sec": { "$ref": "#/$defs/optionalUnsigned" },
+        "global_download_limit_bytes_per_sec": { "$ref": "#/$defs/optionalUnsigned" },
+        "default_torrent_upload_limit_bytes_per_sec": { "$ref": "#/$defs/optionalUnsigned" },
+        "default_torrent_download_limit_bytes_per_sec": { "$ref": "#/$defs/optionalUnsigned" },
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "downloadRule": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "name", "downloader_id", "site_account_id", "enabled", "scan_interval_secs", "max_publish_age_secs", "min_promo_remaining_secs", "min_size_bytes", "max_size_bytes", "exclude_hit_and_run", "max_concurrent_downloads", "save_path", "upload_limit_bytes_per_sec", "download_limit_bytes_per_sec"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" }, "name": { "$ref": "#/$defs/nonEmpty" },
+        "downloader_id": { "$ref": "#/$defs/id" }, "site_account_id": { "$ref": "#/$defs/id" },
+        "enabled": { "type": "boolean" }, "scan_interval_secs": { "type": "integer", "minimum": 1 },
+        "max_publish_age_secs": { "type": "integer", "minimum": 1 },
+        "min_promo_remaining_secs": { "type": "integer", "minimum": 0 },
+        "min_size_bytes": { "$ref": "#/$defs/optionalUnsigned" }, "max_size_bytes": { "$ref": "#/$defs/optionalUnsigned" },
+        "exclude_hit_and_run": { "type": "boolean" }, "max_concurrent_downloads": { "type": "integer", "minimum": 1 },
+        "save_path": { "type": ["string", "null"] },
+        "upload_limit_bytes_per_sec": { "$ref": "#/$defs/optionalUnsigned" },
+        "download_limit_bytes_per_sec": { "$ref": "#/$defs/optionalUnsigned" }
+      }
+    },
+    "expression": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false, "required": ["node", "operator", "children"],
+          "properties": { "node": { "const": "group" }, "operator": { "enum": ["and", "or"] }, "children": { "type": "array", "items": { "$ref": "#/$defs/expression" } } }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["node", "field", "operator", "value"],
+          "properties": {
+            "node": { "const": "condition" },
+            "field": { "enum": ["seeding_time", "size", "ratio", "is_complete", "upload_speed", "uploaded_bytes"] },
+            "operator": { "enum": ["greater_than", "greater_than_or_equal", "less_than", "less_than_or_equal", "inside_closed_range", "outside_closed_range", "is"] },
+            "value": { "$ref": "#/$defs/conditionValue" }
+          }
+        }
+      ]
+    },
+    "conditionValue": {
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["kind", "value"], "properties": { "kind": { "const": "number" }, "value": { "type": "number", "minimum": 0 } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "min", "max"], "properties": { "kind": { "const": "range" }, "min": { "type": "number", "minimum": 0 }, "max": { "type": "number", "minimum": 0 } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "value"], "properties": { "kind": { "const": "boolean" }, "value": { "type": "boolean" } } }
+      ]
+    },
+    "sort": {
+      "type": "object", "additionalProperties": false, "required": ["field", "direction"],
+      "properties": { "field": { "enum": ["seeding_time", "size", "ratio", "upload_speed", "uploaded_bytes", "completed_at", "added_at"] }, "direction": { "enum": ["asc", "desc"] } }
+    },
+    "deletionPolicy": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "downloader_id", "enabled", "expression", "sort"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" }, "downloader_id": { "$ref": "#/$defs/id" },
+        "enabled": { "type": "boolean" }, "expression": { "anyOf": [{ "$ref": "#/$defs/expression" }, { "type": "null" }] },
+        "sort": { "type": "array", "items": { "$ref": "#/$defs/sort" } }
+      }
+    }
+  }
+}

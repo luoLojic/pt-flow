@@ -649,7 +649,8 @@ async fn reclaim_with_downloader(
     }
     report.state = InstanceState::Reclaiming;
 
-    for candidate in evaluated {
+    for (candidate_index, candidate) in evaluated.into_iter().enumerate() {
+        let candidate_position = candidate_index + 1;
         if database.global_paused().await? {
             report.global_paused = true;
             break;
@@ -678,6 +679,20 @@ async fn reclaim_with_downloader(
             continue;
         }
 
+        let candidate_detail = serde_json::json!({
+            "candidate_position": candidate_position,
+            "sort": &policy.sort,
+            "name": current.name,
+            "seeding_time_secs": metrics.seeding_time_secs,
+            "size_bytes": metrics.size_bytes,
+            "ratio": metrics.ratio.map(|value| if value.is_infinite() { "infinite".to_owned() } else { value.to_string() }),
+            "upload_speed_bytes_per_sec": metrics.upload_speed_bytes_per_sec,
+            "uploaded_bytes": metrics.uploaded_bytes,
+            "completed_at": metrics.completed_at,
+            "added_at": metrics.added_at,
+        });
+        let candidate_detail_json = candidate_detail.to_string();
+
         let delete_result = downloader.delete_with_data(&current.hash).await;
         let confirmation = downloader.find_by_infohash(&current.hash).await;
         let outcome = match (delete_result, confirmation) {
@@ -703,11 +718,11 @@ async fn reclaim_with_downloader(
                         None,
                         Some(&current.hash),
                         "已删除下载任务和数据",
-                        None,
+                        Some(&candidate_detail_json),
                     )
                     .await?;
                 report.deleted += 1;
-                info!(downloader_id = %downloader_config.id, infohash = %current.hash, "torrent and data deleted");
+                info!(downloader_id = %downloader_config.id, infohash = %current.hash, candidate_position, seeding_time_secs = ?metrics.seeding_time_secs, "torrent and data deleted");
             }
             Err(reason) => {
                 report.failed += 1;
@@ -717,6 +732,7 @@ async fn reclaim_with_downloader(
                 let detail = serde_json::json!({
                     "reason": reason,
                     "rolling_24h_failures": failure_count,
+                    "candidate": &candidate_detail,
                 })
                 .to_string();
                 database
@@ -1538,6 +1554,40 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+        close_test_database(database, path).await;
+    }
+
+    #[tokio::test]
+    async fn reclaim_deletes_candidates_in_configured_seeding_time_descending_order() {
+        let (database, path) = test_database("reclaim-sort-order").await;
+        let oldest_hash = "1111111111111111111111111111111111111111";
+        let middle_hash = "2222222222222222222222222222222222222222";
+        let newest_hash = "3333333333333333333333333333333333333333";
+        let mut oldest = managed_view(oldest_hash);
+        oldest.seeding_time = Some(300);
+        let mut middle = managed_view(middle_hash);
+        middle.seeding_time = Some(100);
+        let mut newest = managed_view(newest_hash);
+        newest.seeding_time = Some(20);
+        let mock = MockDownloader::new([50, 50, 50, 150], vec![newest, oldest, middle]);
+        let mut config = AppConfig::default();
+        config.system.deletion_attempt_interval_secs = 0;
+
+        let report = reclaim_with_downloader(
+            &config,
+            &database,
+            &downloader_config(),
+            Some(&deletion_policy()),
+            &mock,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.deleted, 3);
+        assert_eq!(
+            mock.deleted.lock().unwrap().as_slice(),
+            &[oldest_hash, middle_hash, newest_hash]
         );
         close_test_database(database, path).await;
     }

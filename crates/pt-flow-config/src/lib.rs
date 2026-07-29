@@ -53,7 +53,7 @@ impl Default for SystemConfig {
     fn default() -> Self {
         Self {
             timezone: "Asia/Shanghai".to_owned(),
-            auto_tasks_enabled: true,
+            auto_tasks_enabled: false,
             web_bind: "0.0.0.0".to_owned(),
             web_port: 8087,
             reconnect_interval_secs: 180,

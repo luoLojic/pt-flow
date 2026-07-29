@@ -2,7 +2,7 @@
   "version": 1,
   "system": {
     "timezone": "Asia/Shanghai",
-    "auto_tasks_enabled": true,
+    "auto_tasks_enabled": false,
     "web_bind": "0.0.0.0",
     "web_port": 8087,
     "reconnect_interval_secs": 180,
@@ -14,4 +14,3 @@
   "download_rules": [],
   "deletion_policies": []
 }
-

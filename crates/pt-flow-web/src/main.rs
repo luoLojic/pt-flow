@@ -397,21 +397,21 @@ async fn run_scheduler(state: AppState) {
             .iter()
             .filter(|policy| policy.enabled)
         {
-            if reclaim_due
-                .get(&policy.downloader_id)
-                .is_some_and(|deadline| *deadline > now)
-            {
+            if !scheduler_deadline_reached(
+                &mut reclaim_due,
+                &policy.downloader_id,
+                now,
+                std::time::Duration::from_secs(config.system.deletion_retry_interval_secs.max(1)),
+            ) {
                 continue;
             }
-            reclaim_due.insert(
-                policy.downloader_id.clone(),
-                now + std::time::Duration::from_secs(
-                    config.system.deletion_retry_interval_secs.max(1),
-                ),
-            );
             let _flow = state.flow_lock.lock().await;
+            let current_config = state.config.read().await.clone();
+            if !automatic_reclaim_enabled(&current_config, &policy.downloader_id) {
+                continue;
+            }
             match pt_flow_engine::reclaim_downloader(
-                &config,
+                &current_config,
                 &state.database,
                 &policy.downloader_id,
             )
@@ -452,18 +452,20 @@ async fn run_scheduler(state: AppState) {
             if state.database.global_paused().await.unwrap_or(true) {
                 break;
             }
-            if scan_due
-                .get(&rule.id)
-                .is_some_and(|deadline| *deadline > now)
-            {
+            if !scheduler_deadline_reached(
+                &mut scan_due,
+                &rule.id,
+                now,
+                std::time::Duration::from_secs(rule.scan_interval_secs.max(1)),
+            ) {
                 continue;
             }
-            scan_due.insert(
-                rule.id.clone(),
-                now + std::time::Duration::from_secs(rule.scan_interval_secs.max(1)),
-            );
             let _flow = state.flow_lock.lock().await;
-            match pt_flow_engine::scan_rule(&config, &state.database, &rule.id).await {
+            let current_config = state.config.read().await.clone();
+            if !automatic_scan_enabled(&current_config, &rule.id) {
+                continue;
+            }
+            match pt_flow_engine::scan_rule(&current_config, &state.database, &rule.id).await {
                 Ok(report) => {
                     info!(rule_id = %rule.id, inspected = report.inspected, eligible = report.eligible, added = report.added, skipped = report.skipped, failed = report.failed, "automatic scan completed");
                     let detail = json!({
@@ -508,6 +510,41 @@ async fn run_scheduler(state: AppState) {
             }
         }
     }
+}
+
+fn scheduler_deadline_reached(
+    due: &mut HashMap<String, Instant>,
+    id: &str,
+    now: Instant,
+    interval: std::time::Duration,
+) -> bool {
+    match due.get(id) {
+        None => {
+            due.insert(id.to_owned(), now + interval);
+            false
+        }
+        Some(deadline) if *deadline > now => false,
+        Some(_) => {
+            due.insert(id.to_owned(), now + interval);
+            true
+        }
+    }
+}
+
+fn automatic_scan_enabled(config: &AppConfig, rule_id: &str) -> bool {
+    config.system.auto_tasks_enabled
+        && config
+            .download_rules
+            .iter()
+            .any(|rule| rule.id == rule_id && rule.enabled)
+}
+
+fn automatic_reclaim_enabled(config: &AppConfig, downloader_id: &str) -> bool {
+    config.system.auto_tasks_enabled
+        && config
+            .deletion_policies
+            .iter()
+            .any(|policy| policy.downloader_id == downloader_id && policy.enabled)
 }
 
 async fn get_config(
@@ -797,6 +834,74 @@ mod tests {
     use url::Url;
 
     use super::*;
+
+    #[test]
+    fn scheduler_waits_one_interval_before_first_automatic_run() {
+        let mut due = HashMap::new();
+        let now = Instant::now();
+        let interval = std::time::Duration::from_secs(180);
+        assert!(!scheduler_deadline_reached(&mut due, "rule", now, interval));
+        assert!(!scheduler_deadline_reached(
+            &mut due,
+            "rule",
+            now + std::time::Duration::from_secs(179),
+            interval
+        ));
+        assert!(scheduler_deadline_reached(
+            &mut due,
+            "rule",
+            now + interval,
+            interval
+        ));
+    }
+
+    #[test]
+    fn automatic_scan_recheck_honors_latest_total_and_rule_switches() {
+        let mut config = AppConfig::default();
+        config
+            .download_rules
+            .push(pt_flow_config::DownloadRuleConfig {
+                id: "rule".to_owned(),
+                name: "rule".to_owned(),
+                downloader_id: "downloader-1".to_owned(),
+                site_account_id: "site-1".to_owned(),
+                enabled: true,
+                scan_interval_secs: 180,
+                max_publish_age_secs: 24 * 60 * 60,
+                min_promo_remaining_secs: 60 * 60,
+                min_size_bytes: None,
+                max_size_bytes: None,
+                exclude_hit_and_run: true,
+                max_concurrent_downloads: 1,
+                save_path: None,
+                upload_limit_bytes_per_sec: None,
+                download_limit_bytes_per_sec: None,
+            });
+        assert!(!automatic_scan_enabled(&config, "rule"));
+        config.system.auto_tasks_enabled = true;
+        assert!(automatic_scan_enabled(&config, "rule"));
+        config.download_rules[0].enabled = false;
+        assert!(!automatic_scan_enabled(&config, "rule"));
+    }
+
+    #[test]
+    fn automatic_reclaim_recheck_honors_latest_total_and_policy_switches() {
+        let mut config = AppConfig::default();
+        config
+            .deletion_policies
+            .push(pt_flow_config::DeletionPolicyConfig {
+                id: "policy".to_owned(),
+                downloader_id: "downloader-1".to_owned(),
+                enabled: true,
+                expression: None,
+                sort: Vec::new(),
+            });
+        assert!(!automatic_reclaim_enabled(&config, "downloader-1"));
+        config.system.auto_tasks_enabled = true;
+        assert!(automatic_reclaim_enabled(&config, "downloader-1"));
+        config.deletion_policies[0].enabled = false;
+        assert!(!automatic_reclaim_enabled(&config, "downloader-1"));
+    }
 
     #[test]
     fn config_response_redacts_all_saved_credentials() {

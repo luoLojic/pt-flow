@@ -118,6 +118,25 @@ pub enum DownloaderError {
     InvalidTorrent(String),
 }
 
+impl DownloaderError {
+    pub fn is_connectivity_failure(&self) -> bool {
+        match self {
+            Self::Request(_) | Self::Authentication => true,
+            Self::Http(status) => {
+                status.is_server_error()
+                    || matches!(
+                        *status,
+                        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                    )
+            }
+            Self::Unsupported(_)
+            | Self::Api(_)
+            | Self::SpaceUnavailable
+            | Self::InvalidTorrent(_) => false,
+        }
+    }
+}
+
 #[async_trait]
 pub trait Downloader: Send + Sync {
     async fn test_connection(&self) -> Result<DownloaderInfo, DownloaderError>;
@@ -146,7 +165,11 @@ pub struct QbittorrentAdapter {
 impl QbittorrentAdapter {
     pub fn new(base_url: Url, username: String, password: String) -> Result<Self, DownloaderError> {
         Ok(Self {
-            client: Client::builder().cookie_store(true).build()?,
+            client: Client::builder()
+                .cookie_store(true)
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(45))
+                .build()?,
             base_url,
             username,
             password,
@@ -353,15 +376,18 @@ impl Downloader for QbittorrentAdapter {
         upload_limit: Option<u64>,
         download_limit: Option<u64>,
     ) -> Result<(), DownloaderError> {
-        self.login().await?;
         for (path, limit) in [
             ("transfer/setUploadLimit", upload_limit),
             ("transfer/setDownloadLimit", download_limit),
         ] {
+            let Some(limit) = limit else {
+                continue;
+            };
+            self.login().await?;
             let response = self
                 .client
                 .post(self.endpoint(path)?)
-                .form(&[("limit", limit.unwrap_or(0).min(i64::MAX as u64).to_string())])
+                .form(&[("limit", limit.min(i64::MAX as u64).to_string())])
                 .send()
                 .await?;
             if !response.status().is_success() {
@@ -524,5 +550,14 @@ mod tests {
         assert!(valid_infohash("0123456789012345678901234567890123456789"));
         assert!(!valid_infohash("../all"));
         assert!(!valid_infohash("0123"));
+    }
+
+    #[test]
+    fn connectivity_failures_are_distinct_from_definite_api_rejections() {
+        assert!(DownloaderError::Authentication.is_connectivity_failure());
+        assert!(DownloaderError::Http(StatusCode::SERVICE_UNAVAILABLE).is_connectivity_failure());
+        assert!(DownloaderError::Http(StatusCode::TOO_MANY_REQUESTS).is_connectivity_failure());
+        assert!(!DownloaderError::Http(StatusCode::BAD_REQUEST).is_connectivity_failure());
+        assert!(!DownloaderError::Api("Fails.".to_owned()).is_connectivity_failure());
     }
 }

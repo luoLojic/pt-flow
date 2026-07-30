@@ -34,11 +34,11 @@ pub struct NormalizedTorrent {
     pub id: String,
     pub title: String,
     pub subtitle: Option<String>,
-    pub size_bytes: u64,
+    pub size_bytes: Option<u64>,
     pub published_at: Option<i64>,
     pub promo: PromoKind,
     pub promo_ends_at: Option<i64>,
-    pub hit_and_run: bool,
+    pub hit_and_run: Option<bool>,
     pub seeders: Option<u64>,
     pub leechers: Option<u64>,
     pub completed: Option<u64>,
@@ -99,6 +99,8 @@ impl MTeamPlugin {
         Ok(Self {
             client: Client::builder()
                 .http1_only()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(45))
                 .user_agent("pt-flow/0.1")
                 .build()?,
             base_url,
@@ -253,6 +255,8 @@ impl CarptPlugin {
         Ok(Self {
             client: Client::builder()
                 .redirect(Policy::limited(10))
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(45))
                 .user_agent(
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                      (KHTML, like Gecko) Chrome/138.0 Safari/537.36 pt-flow/0.1",
@@ -274,10 +278,7 @@ impl CarptPlugin {
         let response = request.header(COOKIE, &self.cookie).send().await?;
         if matches!(
             response.status(),
-            StatusCode::UNAUTHORIZED
-                | StatusCode::FORBIDDEN
-                | StatusCode::BAD_GATEWAY
-                | StatusCode::GATEWAY_TIMEOUT
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
         ) || looks_like_login_url(response.url().as_str())
             || response
                 .headers()
@@ -518,7 +519,7 @@ fn parse_carpt_row(
     row: &ElementRef<'_>,
     cells: &[ElementRef<'_>],
     columns: &CarptColumns,
-    requested_promo: PromoKind,
+    _requested_promo: PromoKind,
 ) -> Option<NormalizedTorrent> {
     let title_selector = Selector::parse("a[href*='details.php?id=']").ok()?;
     let (anchor, id) = row.select(&title_selector).find_map(|anchor| {
@@ -545,7 +546,7 @@ fn parse_carpt_row(
             let value = text.strip_prefix(&title).unwrap_or(&text).trim();
             (!value.is_empty()).then(|| value.to_owned())
         });
-    let promo = row_promo(row).unwrap_or(requested_promo);
+    let promo = row_promo(row).unwrap_or(PromoKind::Other);
     let promo_ends_at = promo_remaining_seconds(row).map(|remaining| {
         Utc::now()
             .timestamp()
@@ -555,11 +556,13 @@ fn parse_carpt_row(
         id,
         title,
         subtitle,
-        size_bytes: parse_size_bytes(&normalized_text(cells.get(columns.size?)?))?,
+        size_bytes: Some(parse_size_bytes(&normalized_text(
+            cells.get(columns.size?)?,
+        ))?),
         published_at: parse_carpt_time(cells.get(columns.time?)?),
         promo,
         promo_ends_at,
-        hit_and_run: has_class_token(row, "hitandrun"),
+        hit_and_run: Some(has_class_token(row, "hitandrun")),
         seeders: column_number(cells, columns.seeders),
         leechers: column_number(cells, columns.leechers),
         completed: column_number(cells, columns.completed),
@@ -589,7 +592,9 @@ fn has_class_token(row: &ElementRef<'_>, token: &str) -> bool {
 
 fn promo_remaining_seconds(row: &ElementRef<'_>) -> Option<u64> {
     let image_selector = Selector::parse("img").ok()?;
-    row.select(&image_selector)
+    let title_selector = Selector::parse("table.torrentname").ok()?;
+    let image_texts = row
+        .select(&image_selector)
         .filter(|image| {
             image
                 .value()
@@ -604,8 +609,13 @@ fn promo_remaining_seconds(row: &ElementRef<'_>) -> Option<u64> {
             .into_iter()
             .flatten()
         })
-        .chain(std::iter::once(normalized_text(row).as_str()))
-        .find_map(parse_chinese_duration)
+        .map(str::to_owned);
+    let title_texts = row
+        .select(&title_selector)
+        .map(|element| normalized_text(&element));
+    image_texts
+        .chain(title_texts)
+        .find_map(|text| parse_chinese_duration(&text))
 }
 
 fn parse_chinese_duration(text: &str) -> Option<u64> {
@@ -613,13 +623,16 @@ fn parse_chinese_duration(text: &str) -> Option<u64> {
         Regex::new(r"(?:(\d+)\s*天)?\s*(?:(\d+)\s*(?:小时|時|时))?\s*(?:(\d+)\s*(?:分钟|分鐘|分))?\s*(?:(\d+)\s*秒)?")
             .expect("duration regex")
     });
-    if !["剩余", "剩餘", "将在", "將在"]
+    let marker_index = ["剩余", "剩餘", "将在", "將在"]
         .iter()
-        .any(|marker| text.contains(marker))
-    {
-        return None;
-    }
-    DURATION.captures_iter(text).find_map(|captures| {
+        .filter_map(|marker| text.find(marker))
+        .min()?;
+    let window = text[marker_index..].chars().take(48).collect::<String>();
+    DURATION.captures_iter(&window).find_map(|captures| {
+        let matched = captures.get(0)?;
+        if window[matched.end()..].trim_start().starts_with('前') {
+            return None;
+        }
         let values = (1..=4)
             .map(|index| {
                 captures
@@ -774,7 +787,7 @@ fn normalize_mteam_torrent(row: &Value) -> Option<NormalizedTorrent> {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned),
-        size_bytes: value_u64(row.get("size")).unwrap_or(0),
+        size_bytes: value_u64(row.get("size")),
         published_at: parse_timestamp(row.get("createdDate")),
         promo: match selected_discount {
             "FREE" => PromoKind::Free,
@@ -782,9 +795,11 @@ fn normalize_mteam_torrent(row: &Value) -> Option<NormalizedTorrent> {
             _ => PromoKind::Other,
         },
         promo_ends_at,
-        hit_and_run: labels.iter().any(|label| {
-            let compact = label.replace(['&', '-', '_', ' '], "");
-            compact == "hr" || label.contains("hitandrun")
+        hit_and_run: row.get("labelsNew").and_then(Value::as_array).map(|_| {
+            labels.iter().any(|label| {
+                let compact = label.replace(['&', '-', '_', ' '], "");
+                compact == "hr" || label.contains("hitandrun")
+            })
         }),
         seeders: value_u64(status.get("seeders")),
         leechers: value_u64(status.get("leechers")),
@@ -843,7 +858,12 @@ fn parse_timestamp(value: Option<&Value>) -> Option<i64> {
             ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"]
                 .iter()
                 .find_map(|format| NaiveDateTime::parse_from_str(text, format).ok())
-                .map(|value| value.and_utc().timestamp())
+                .and_then(|value| {
+                    FixedOffset::east_opt(8 * 3_600)?
+                        .from_local_datetime(&value)
+                        .single()
+                        .map(|value| value.timestamp())
+                })
         })
 }
 
@@ -860,9 +880,17 @@ mod tests {
         });
         let torrent = normalize_mteam_torrent(&row).unwrap();
         assert_eq!(torrent.promo, PromoKind::Free);
-        assert_eq!(torrent.size_bytes, 1234);
+        assert_eq!(torrent.size_bytes, Some(1234));
         assert_eq!(torrent.seeders, Some(8));
-        assert!(torrent.hit_and_run);
+        assert_eq!(torrent.hit_and_run, Some(true));
+        assert_eq!(
+            torrent.published_at,
+            FixedOffset::east_opt(8 * 3_600)
+                .unwrap()
+                .with_ymd_and_hms(2026, 7, 27, 12, 0, 0)
+                .single()
+                .map(|value| value.timestamp())
+        );
         assert_eq!(torrent.promo_ends_at, Some(1_893_456_000));
     }
 
@@ -875,13 +903,13 @@ mod tests {
         assert_eq!(page.torrents[0].id, "101");
         assert_eq!(page.torrents[0].title, "Free title");
         assert_eq!(page.torrents[0].subtitle.as_deref(), Some("Free subtitle"));
-        assert_eq!(page.torrents[0].size_bytes, 1_610_612_736);
+        assert_eq!(page.torrents[0].size_bytes, Some(1_610_612_736));
         assert_eq!(page.torrents[0].promo, PromoKind::Free);
         assert_eq!(page.torrents[0].seeders, Some(8));
         assert_eq!(page.torrents[0].leechers, Some(3));
         assert_eq!(page.torrents[0].completed, Some(12));
         assert_eq!(page.torrents[1].promo, PromoKind::TwoXFree);
-        assert!(page.torrents[1].hit_and_run);
+        assert_eq!(page.torrents[1].hit_and_run, Some(true));
     }
 
     #[test]
@@ -889,6 +917,12 @@ mod tests {
         assert_eq!(parse_size_bytes("700 MB"), Some(700 * 1024 * 1024));
         assert_eq!(parse_size_bytes("1.5 GB"), Some(3 * 1024 * 1024 * 1024 / 2));
         assert_eq!(parse_size_bytes("unknown"), None);
+        assert_eq!(parse_chinese_duration("剩余 17时50分"), Some(64_200));
+        assert_eq!(parse_chinese_duration("Free title 3天前"), None);
+        assert_eq!(
+            parse_chinese_duration("剩余说明很长，但发布时间是 3天前"),
+            None
+        );
         assert!(parse_relative_time("3天前").is_some());
         assert_eq!(
             parse_china_datetime("2026-07-28"),
@@ -898,5 +932,29 @@ mod tests {
                 .single()
                 .map(|value| value.timestamp())
         );
+    }
+
+    #[test]
+    fn carpt_rows_without_explicit_promotion_fail_closed() {
+        let html = include_str!("../tests/fixtures/carpt_torrents.html")
+            .replace("pro_free\"", "pro_normal\"")
+            .replace("pro_free2up\"", "pro_normal\"");
+        let page = parse_carpt_page(&html, PromoKind::Free, 0).unwrap();
+        assert!(
+            page.torrents
+                .iter()
+                .all(|item| item.promo == PromoKind::Other)
+        );
+    }
+
+    #[test]
+    fn mteam_missing_size_and_labels_remain_unknown() {
+        let row = json!({
+            "id": "43", "name": "Unknown fields", "createdDate": "2026-07-27 12:00:00",
+            "status": {"discount": "FREE"}
+        });
+        let torrent = normalize_mteam_torrent(&row).unwrap();
+        assert_eq!(torrent.size_bytes, None);
+        assert_eq!(torrent.hit_and_run, None);
     }
 }

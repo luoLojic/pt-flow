@@ -123,11 +123,11 @@ export type NormalizedTorrent = {
   id: string
   title: string
   subtitle: string | null
-  size_bytes: number
+  size_bytes: number | null
   published_at: number | null
   promo: PromoKind
   promo_ends_at: number | null
-  hit_and_run: boolean
+  hit_and_run: boolean | null
   seeders: number | null
   leechers: number | null
   completed: number | null

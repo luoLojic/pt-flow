@@ -13,8 +13,8 @@ use pt_flow_config::{
 use pt_flow_core::{InstanceState, Tri, utc_now_seconds};
 use pt_flow_db::{Database, ManagedTorrentRecord};
 use pt_flow_downloader::{
-    AddTorrentRequest, Downloader, MANAGED_CATEGORY, QbittorrentAdapter, TorrentView,
-    torrent_infohash,
+    AddTorrentRequest, Downloader, DownloaderError, MANAGED_CATEGORY, QbittorrentAdapter,
+    TorrentView, torrent_infohash,
 };
 use pt_flow_site::{CarptPlugin, MTeamPlugin, NormalizedTorrent, SearchPage, SitePlugin};
 use serde::Serialize;
@@ -22,6 +22,8 @@ use tracing::{info, warn};
 
 const MANUAL_CATEGORY_SITE_PLUGIN_ID: &str = "manual-qb-category";
 const MANUAL_CATEGORY_RULE_ID: &str = "manual-category";
+const ADD_CONFIRM_ATTEMPTS: usize = 5;
+const ADD_CONFIRM_INTERVAL: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EvaluatedTorrent {
@@ -115,6 +117,13 @@ pub struct ReclaimReport {
     pub candidate_count: usize,
     pub deleted: usize,
     pub failed: usize,
+}
+
+#[derive(Debug)]
+enum DeleteAttemptOutcome {
+    Deleted,
+    DefiniteFailure(String),
+    ConnectivityFailure(String),
 }
 
 #[derive(Debug, Clone)]
@@ -260,12 +269,33 @@ pub async fn submit_torrent(
         .await
         .context("下载种子文件失败")?;
     let infohash = torrent_infohash(&bytes).context("种子文件解析失败")?;
-    if downloader
+    if let Some(existing) = downloader
         .find_by_infohash(&infohash)
         .await
         .context("提交前检查重复任务失败")?
-        .is_some()
     {
+        if existing.category == MANAGED_CATEGORY {
+            let previous_attempts = database
+                .add_attempt_status(&site.plugin_id, &torrent.id)
+                .await?
+                .attempts;
+            database
+                .record_successful_add(
+                    &downloader_config.id,
+                    &infohash,
+                    &site.plugin_id,
+                    &torrent.id,
+                    &rule.id,
+                    previous_attempts.saturating_add(1),
+                )
+                .await
+                .context("对账已存在任务时写入管理记录失败")?;
+            return Ok(SubmissionResult {
+                added: false,
+                message: "下载器中已存在 pt-flow 任务，已补齐管理和去重记录".to_owned(),
+                infohash: Some(infohash),
+            });
+        }
         return Ok(skipped(
             "下载器中已存在相同 infohash；为避免接管非 pt-flow 任务，本次未提交",
         ));
@@ -296,17 +326,23 @@ pub async fn submit_torrent(
     };
     let add_result = downloader.add_torrent(request).await;
     let confirmed = match add_result {
-        Ok(returned_hash) => downloader
-            .find_by_infohash(&returned_hash)
-            .await
-            .context("提交结果复查失败")?
-            .is_some_and(|item| item.category == MANAGED_CATEGORY),
+        Ok(returned_hash) => confirm_managed_torrent(
+            downloader.as_ref(),
+            &returned_hash,
+            ADD_CONFIRM_ATTEMPTS,
+            ADD_CONFIRM_INTERVAL,
+        )
+        .await
+        .context("提交结果复查失败")?,
         Err(error) => {
-            let found = downloader
-                .find_by_infohash(&infohash)
-                .await
-                .unwrap_or(None)
-                .is_some_and(|item| item.category == MANAGED_CATEGORY);
+            let found = confirm_managed_torrent(
+                downloader.as_ref(),
+                &infohash,
+                ADD_CONFIRM_ATTEMPTS,
+                ADD_CONFIRM_INTERVAL,
+            )
+            .await
+            .context("提交请求失败且结果无法确认，本轮不计为确定失败")?;
             if !found {
                 let status = database
                     .record_add_failure(
@@ -394,6 +430,27 @@ pub async fn submit_torrent(
         message: "已提交到下载器，并写入永久去重记录".to_owned(),
         infohash: Some(infohash),
     })
+}
+
+async fn confirm_managed_torrent(
+    downloader: &dyn Downloader,
+    infohash: &str,
+    attempts: usize,
+    interval: Duration,
+) -> Result<bool, DownloaderError> {
+    for attempt in 0..attempts.max(1) {
+        if downloader
+            .find_by_infohash(infohash)
+            .await?
+            .is_some_and(|item| item.category == MANAGED_CATEGORY)
+        {
+            return Ok(true);
+        }
+        if attempt + 1 < attempts && !interval.is_zero() {
+            tokio::time::sleep(interval).await;
+        }
+    }
+    Ok(false)
 }
 
 pub async fn scan_rule(
@@ -695,18 +752,10 @@ async fn reclaim_with_downloader(
 
         let delete_result = downloader.delete_with_data(&current.hash).await;
         let confirmation = downloader.find_by_infohash(&current.hash).await;
-        let outcome = match (delete_result, confirmation) {
-            (_, Ok(None)) => Ok(()),
-            (Ok(()), Ok(Some(_))) => Err("下载器接受了删除请求，但任务仍然存在".to_owned()),
-            (Err(error), Ok(Some(_))) => Err(error.to_string()),
-            (Ok(()), Err(error)) => Err(format!("删除结果无法确认: {error}")),
-            (Err(delete_error), Err(confirm_error)) => Err(format!(
-                "删除请求失败且结果无法确认: {delete_error}; {confirm_error}"
-            )),
-        };
+        let outcome = classify_delete_outcome(delete_result, confirmation);
 
         match outcome {
-            Ok(()) => {
+            DeleteAttemptOutcome::Deleted => {
                 database
                     .mark_managed_deleted(&downloader_config.id, &current.hash)
                     .await?;
@@ -724,7 +773,28 @@ async fn reclaim_with_downloader(
                 report.deleted += 1;
                 info!(downloader_id = %downloader_config.id, infohash = %current.hash, candidate_position, seeding_time_secs = ?metrics.seeding_time_secs, "torrent and data deleted");
             }
-            Err(reason) => {
+            DeleteAttemptOutcome::ConnectivityFailure(reason) => {
+                report.state = InstanceState::Offline;
+                let detail = serde_json::json!({
+                    "reason": reason,
+                    "candidate": &candidate_detail,
+                })
+                .to_string();
+                database
+                    .audit(
+                        "warning",
+                        "reclaim",
+                        Some(&downloader_config.id),
+                        None,
+                        Some(&current.hash),
+                        "下载器连接中断，本轮停止回收且不计入删除熔断",
+                        Some(&detail),
+                    )
+                    .await?;
+                warn!(downloader_id = %downloader_config.id, infohash = %current.hash, %reason, "reclaim stopped because downloader became unavailable");
+                break;
+            }
+            DeleteAttemptOutcome::DefiniteFailure(reason) => {
                 report.failed += 1;
                 let failure_count = database
                     .record_delete_failure(&downloader_config.id, &current.hash, &reason)
@@ -783,10 +853,43 @@ async fn reclaim_with_downloader(
         }
     }
 
-    if !report.global_paused {
+    if !report.global_paused && report.state != InstanceState::Offline {
         report.state = InstanceState::WaitingNoCandidate;
     }
     Ok(report)
+}
+
+fn classify_delete_outcome(
+    delete_result: Result<(), DownloaderError>,
+    confirmation: Result<Option<TorrentView>, DownloaderError>,
+) -> DeleteAttemptOutcome {
+    match (delete_result, confirmation) {
+        (_, Ok(None)) => DeleteAttemptOutcome::Deleted,
+        (Ok(()), Ok(Some(_))) => {
+            DeleteAttemptOutcome::DefiniteFailure("下载器接受了删除请求，但任务仍然存在".to_owned())
+        }
+        (Err(error), Ok(Some(_))) if error.is_connectivity_failure() => {
+            DeleteAttemptOutcome::ConnectivityFailure(error.to_string())
+        }
+        (Err(error), Ok(Some(_))) => DeleteAttemptOutcome::DefiniteFailure(error.to_string()),
+        (Ok(()), Err(error)) if error.is_connectivity_failure() => {
+            DeleteAttemptOutcome::ConnectivityFailure(format!("删除结果无法确认: {error}"))
+        }
+        (Ok(()), Err(error)) => {
+            DeleteAttemptOutcome::DefiniteFailure(format!("删除结果无法确认: {error}"))
+        }
+        (Err(delete_error), Err(confirm_error))
+            if delete_error.is_connectivity_failure()
+                || confirm_error.is_connectivity_failure() =>
+        {
+            DeleteAttemptOutcome::ConnectivityFailure(format!(
+                "删除请求失败且结果无法确认: {delete_error}; {confirm_error}"
+            ))
+        }
+        (Err(delete_error), Err(confirm_error)) => DeleteAttemptOutcome::DefiniteFailure(format!(
+            "删除请求失败且结果无法确认: {delete_error}; {confirm_error}"
+        )),
+    }
 }
 
 async fn load_evaluated_managed(
@@ -820,7 +923,7 @@ async fn load_evaluated_managed(
             continue;
         }
         torrent.hash = normalized_hash.clone();
-        let record = if let Some(record) = records.get(&normalized_hash).cloned() {
+        let mut record = if let Some(record) = records.get(&normalized_hash).cloned() {
             record
         } else if adopt_missing {
             database
@@ -845,6 +948,13 @@ async fn load_evaluated_managed(
                 state: "active".to_owned(),
             }
         };
+        if adopt_missing && torrent.is_complete() && record.first_seen_complete_at.is_none() {
+            let completed_at = torrent.completed_at().unwrap_or(now);
+            database
+                .mark_managed_complete(&downloader_config.id, &normalized_hash, Some(completed_at))
+                .await?;
+            record.first_seen_complete_at = Some(completed_at);
+        }
         let category_adopted = record.site_plugin_id == MANUAL_CATEGORY_SITE_PLUGIN_ID;
         let metrics = deletion_metrics(&torrent, &record);
         let mut conditions = Vec::new();
@@ -1125,22 +1235,30 @@ pub fn evaluate(
     let age_ok = torrent
         .published_at
         .and_then(|published| now.checked_sub(published))
-        .is_some_and(|age| age >= 0 && age <= rule.max_publish_age_secs as i64);
+        .is_some_and(|age| age >= -300 && age <= rule.max_publish_age_secs as i64);
     if !promo_ok && !age_ok {
         reasons.push("免费剩余时间和发布时间均未达到规则要求".to_owned());
     }
-    if let Some(min) = rule.min_size_bytes
-        && torrent.size_bytes < min
-    {
-        reasons.push("体积小于规则下限".to_owned());
+    match torrent.size_bytes {
+        Some(size) => {
+            if rule.min_size_bytes.is_some_and(|min| size < min) {
+                reasons.push("体积小于规则下限".to_owned());
+            }
+            if rule.max_size_bytes.is_some_and(|max| size > max) {
+                reasons.push("体积大于规则上限".to_owned());
+            }
+        }
+        None if rule.min_size_bytes.is_some() || rule.max_size_bytes.is_some() => {
+            reasons.push("种子体积数据不可用".to_owned());
+        }
+        None => {}
     }
-    if let Some(max) = rule.max_size_bytes
-        && torrent.size_bytes > max
-    {
-        reasons.push("体积大于规则上限".to_owned());
-    }
-    if rule.exclude_hit_and_run && torrent.hit_and_run {
-        reasons.push("规则排除 H&R 种子".to_owned());
+    if rule.exclude_hit_and_run {
+        match torrent.hit_and_run {
+            Some(true) => reasons.push("规则排除 H&R 种子".to_owned()),
+            None => reasons.push("H&R 状态数据不可用".to_owned()),
+            Some(false) => {}
+        }
     }
     reasons
 }
@@ -1235,7 +1353,10 @@ fn skipped(message: &str) -> SubmissionResult {
 mod tests {
     use std::{
         collections::VecDeque,
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        },
     };
 
     use super::*;
@@ -1253,7 +1374,8 @@ mod tests {
         free: Arc<Mutex<VecDeque<u64>>>,
         torrents: Arc<Mutex<Vec<TorrentView>>>,
         deleted: Arc<Mutex<Vec<String>>>,
-        fail_delete: bool,
+        delete_error_status: Option<reqwest::StatusCode>,
+        hidden_find_attempts: Arc<AtomicUsize>,
     }
 
     impl MockDownloader {
@@ -1262,7 +1384,8 @@ mod tests {
                 free: Arc::new(Mutex::new(free.into_iter().collect())),
                 torrents: Arc::new(Mutex::new(torrents)),
                 deleted: Arc::new(Mutex::new(Vec::new())),
-                fail_delete: false,
+                delete_error_status: None,
+                hidden_find_attempts: Arc::new(AtomicUsize::new(0)),
             }
         }
     }
@@ -1303,6 +1426,17 @@ mod tests {
             &self,
             infohash: &str,
         ) -> Result<Option<TorrentView>, DownloaderError> {
+            if self
+                .hidden_find_attempts
+                .fetch_update(
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                    |remaining| remaining.checked_sub(1),
+                )
+                .is_ok()
+            {
+                return Ok(None);
+            }
             Ok(self
                 .torrents
                 .lock()
@@ -1314,8 +1448,8 @@ mod tests {
 
         async fn delete_with_data(&self, infohash: &str) -> Result<(), DownloaderError> {
             self.deleted.lock().unwrap().push(infohash.to_owned());
-            if self.fail_delete {
-                return Err(DownloaderError::Api("injected failure".to_owned()));
+            if let Some(status) = self.delete_error_status {
+                return Err(DownloaderError::Http(status));
             }
             self.torrents
                 .lock()
@@ -1408,11 +1542,11 @@ mod tests {
             id: "1".to_owned(),
             title: "test".to_owned(),
             subtitle: None,
-            size_bytes: 10,
+            size_bytes: Some(10),
             published_at: Some(900),
             promo: PromoKind::Free,
             promo_ends_at: None,
-            hit_and_run: false,
+            hit_and_run: Some(false),
             seeders: None,
             leechers: None,
             completed: None,
@@ -1495,6 +1629,20 @@ mod tests {
             Tri::Unknown
         );
         assert!(conditions[0].missing);
+    }
+
+    #[tokio::test]
+    async fn add_confirmation_tolerates_delayed_downloader_visibility() {
+        let hash = "00112233445566778899aabbccddeeff00112233";
+        let mock = MockDownloader::new([150], vec![managed_view(hash)]);
+        mock.hidden_find_attempts.store(2, AtomicOrdering::Release);
+
+        assert!(
+            confirm_managed_torrent(&mock, hash, 5, Duration::ZERO)
+                .await
+                .unwrap()
+        );
+        assert_eq!(mock.hidden_find_attempts.load(AtomicOrdering::Acquire), 0);
     }
 
     #[tokio::test]
@@ -1674,7 +1822,7 @@ mod tests {
             .await
             .unwrap();
         let mut mock = MockDownloader::new([50], vec![managed_view(hash)]);
-        mock.fail_delete = true;
+        mock.delete_error_status = Some(reqwest::StatusCode::BAD_REQUEST);
         let mut config = AppConfig::default();
         config.system.deletion_attempt_interval_secs = 0;
         let report = reclaim_with_downloader(
@@ -1689,6 +1837,89 @@ mod tests {
         assert_eq!(report.failed, 1);
         assert!(report.global_paused);
         assert!(database.global_paused().await.unwrap());
+        close_test_database(database, path).await;
+    }
+
+    #[tokio::test]
+    async fn downloader_outage_during_delete_does_not_trip_breaker() {
+        let (database, path) = test_database("delete-connectivity").await;
+        let hash = "bcdefabcdefabcdefabcdefabcdefabcdefabcde";
+        database
+            .record_successful_add("d", hash, "site", "torrent", "rule", 1)
+            .await
+            .unwrap();
+        database
+            .record_delete_failure("d", hash, "first")
+            .await
+            .unwrap();
+        database
+            .record_delete_failure("d", hash, "second")
+            .await
+            .unwrap();
+        let mut mock = MockDownloader::new([50], vec![managed_view(hash)]);
+        mock.delete_error_status = Some(reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let mut config = AppConfig::default();
+        config.system.deletion_attempt_interval_secs = 0;
+
+        let report = reclaim_with_downloader(
+            &config,
+            &database,
+            &downloader_config(),
+            Some(&deletion_policy()),
+            &mock,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.state, InstanceState::Offline);
+        assert_eq!(report.failed, 0);
+        assert!(!report.global_paused);
+        assert!(!database.global_paused().await.unwrap());
+        assert_eq!(
+            database
+                .delete_failure_count_since(utc_now_seconds() - 24 * 60 * 60)
+                .await
+                .unwrap(),
+            2
+        );
+        close_test_database(database, path).await;
+    }
+
+    #[tokio::test]
+    async fn reclaim_persists_first_observed_completion_time() {
+        let (database, path) = test_database("completion-fallback").await;
+        let hash = "cdefabcdefabcdefabcdefabcdefabcdefabcdef";
+        database
+            .record_successful_add("d", hash, "site", "torrent", "rule", 1)
+            .await
+            .unwrap();
+        let mut completed = managed_view(hash);
+        completed.completion_on = None;
+        completed.seeding_time = None;
+        let mock = MockDownloader::new([50], vec![completed]);
+
+        let evaluated = load_evaluated_managed(
+            &database,
+            &downloader_config(),
+            &mock,
+            deletion_policy().expression.as_ref(),
+            utc_now_seconds(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(evaluated.len(), 1);
+        assert!(evaluated[0].metrics.completed_at.is_some());
+        assert!(
+            database
+                .active_managed_torrent("d", hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .first_seen_complete_at
+                .is_some()
+        );
         close_test_database(database, path).await;
     }
 }

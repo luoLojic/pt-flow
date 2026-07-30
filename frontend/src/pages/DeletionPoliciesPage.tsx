@@ -72,6 +72,7 @@ export default function DeletionPoliciesPage() {
   const [expression, setExpression] = useState<ExpressionConfig>(defaultExpression())
   const [sort, setSort] = useState<SortConfig[]>([{ field: 'seeding_time', direction: 'desc' }])
   const [previewPolicyId, setPreviewPolicyId] = useState<string>()
+  const [previewPage, setPreviewPage] = useState(1)
   const preview = useQuery({
     queryKey: ['deletion-preview', previewPolicyId],
     queryFn: () => api.previewDeletionPolicy(previewPolicyId!),
@@ -90,6 +91,8 @@ export default function DeletionPoliciesPage() {
     form.setFieldsValue({ downloader_id: policy?.downloader_id ?? availableDownloaders[0]?.id, enabled: policy?.enabled ?? true })
   }
   const closeEditor = () => { setEditing(undefined); form.resetFields() }
+  const openPreview = (policyId: string) => { setPreviewPage(1); setPreviewPolicyId(policyId) }
+  const closePreview = () => { setPreviewPage(1); setPreviewPolicyId(undefined) }
   const submit = (values: { downloader_id: string; enabled: boolean }) => {
     if (expression.node === 'group' && expression.children.length === 0) { message.error('删除表达式至少需要一个条件'); return }
     const id = editing?.id ?? createId('deletion-policy')
@@ -109,7 +112,7 @@ export default function DeletionPoliciesPage() {
     {current.config.deletion_policies.length === 0 ? <EmptyList description="尚未创建删除策略" /> : <Table rowKey="id" dataSource={current.config.deletion_policies} pagination={false} columns={[
       { title: '下载器', dataIndex: 'downloader_id', render: downloaderName }, { title: '表达式', dataIndex: 'expression', render: (value: ExpressionConfig | null) => value ? '已配置' : '未配置' },
       { title: '排序级数', dataIndex: 'sort', render: (value: SortConfig[]) => value.length }, { title: '状态', dataIndex: 'enabled', render: (enabled: boolean) => <Tag color={enabled ? 'green' : 'default'}>{enabled ? '启用' : '停用'}</Tag> },
-      { title: '操作', width: 140, render: (_, policy) => <div className="row-actions"><Tooltip title="命中预览（不会删除）"><Button type="text" icon={<Eye size={16} />} onClick={() => setPreviewPolicyId(policy.id)} /></Tooltip><Tooltip title="编辑"><Button type="text" icon={<Pencil size={16} />} onClick={() => openEditor(policy)} /></Tooltip><Popconfirm title="删除这个策略？" onConfirm={() => save.mutate({ current, config: { ...current.config, deletion_policies: current.config.deletion_policies.filter((saved) => saved.id !== policy.id) } })}><Tooltip title="删除"><Button type="text" danger icon={<Trash2 size={16} />} /></Tooltip></Popconfirm></div> },
+      { title: '操作', width: 140, render: (_, policy) => <div className="row-actions"><Tooltip title="命中预览（不会删除）"><Button type="text" icon={<Eye size={16} />} onClick={() => openPreview(policy.id)} /></Tooltip><Tooltip title="编辑"><Button type="text" icon={<Pencil size={16} />} onClick={() => openEditor(policy)} /></Tooltip><Popconfirm title="删除这个策略？" onConfirm={() => save.mutate({ current, config: { ...current.config, deletion_policies: current.config.deletion_policies.filter((saved) => saved.id !== policy.id) } })}><Tooltip title="删除"><Button type="text" danger icon={<Trash2 size={16} />} /></Tooltip></Popconfirm></div> },
     ]} />}
     <Modal width={920} title={editing ? '编辑删除策略' : '创建删除策略'} open={editing !== undefined} onCancel={closeEditor} onOk={() => form.submit()} confirmLoading={save.isPending} destroyOnHidden>
       <Form form={form} layout="vertical" requiredMark={false} onFinish={submit}><div className="form-grid"><Form.Item name="downloader_id" label="下载器" rules={[{ required: true }]}><Select options={availableDownloaders.map((item) => ({ value: item.id, label: item.name }))} /></Form.Item><Form.Item name="enabled" label="启用策略" valuePropName="checked"><Switch /></Form.Item></div></Form>
@@ -118,11 +121,11 @@ export default function DeletionPoliciesPage() {
         <div className="sort-list">{sort.map((item, index) => <div className="sort-row" key={index}><Select value={item.field} options={sortFields} onChange={(field: SortField) => setSort(sort.map((saved, savedIndex) => savedIndex === index ? { ...saved, field } : saved))} /><Segmented value={item.direction} options={[{ value: 'asc', label: '升序' }, { value: 'desc', label: '降序' }]} onChange={(direction) => setSort(sort.map((saved, savedIndex) => savedIndex === index ? { ...saved, direction: direction as 'asc' | 'desc' } : saved))} /><div className="row-actions"><Button type="text" icon={<ChevronUp size={15} />} disabled={index === 0} onClick={() => moveSort(index, -1)} /><Button type="text" icon={<ChevronDown size={15} />} disabled={index === sort.length - 1} onClick={() => moveSort(index, 1)} /><Button type="text" danger icon={<Trash2 size={15} />} onClick={() => setSort(sort.filter((_, savedIndex) => savedIndex !== index))} /></div></div>)}</div>
       </div>
     </Modal>
-    <Modal width={1100} title="删除策略命中预览（只读）" open={Boolean(previewPolicyId)} onCancel={() => setPreviewPolicyId(undefined)} footer={null} destroyOnHidden>
+    <Modal width={1100} title="删除策略命中预览（只读）" open={Boolean(previewPolicyId)} onCancel={closePreview} footer={null} destroyOnHidden>
       {preview.isLoading ? <Skeleton active /> : preview.isError || !preview.data ? <Alert type="error" showIcon message="无法读取删除预览" description={(preview.error as Error | undefined)?.message} /> : <>
         <Alert type={preview.data.global_paused ? 'error' : preview.data.free_space_bytes <= preview.data.threshold_bytes ? 'warning' : 'info'} showIcon message={`${stateLabels[preview.data.state]}：${preview.data.candidate_count} / ${preview.data.managed_count} 个受管任务明确命中`} description={`剩余空间 ${formatBytes(preview.data.free_space_bytes)}，阈值 ${formatBytes(preview.data.threshold_bytes)}。qBittorrent 中手工放入 pt-flow 分类的任务也受删除策略管理；预览本身不会写入记录或执行删除。`} />
-        <Table className="preview-table" size="small" rowKey="infohash" dataSource={preview.data.torrents} pagination={{ pageSize: 10, showSizeChanger: false }} scroll={{ x: 980 }} columns={[
-          { title: '顺序', width: 64, render: (_, __, index) => index + 1 },
+        <Table className="preview-table" size="small" rowKey="infohash" dataSource={preview.data.torrents} pagination={{ current: previewPage, pageSize: 10, showSizeChanger: false, onChange: setPreviewPage }} scroll={{ x: 980 }} columns={[
+          { title: '顺序', width: 64, render: (_, __, index) => (previewPage - 1) * 10 + index + 1 },
           { title: '名称', dataIndex: 'name', ellipsis: true, width: 260 },
           { title: '来源', dataIndex: 'category_adopted', width: 100, render: (adopted: boolean) => <Tag color={adopted ? 'blue' : 'default'}>{adopted ? '手工分类' : '自动添加'}</Tag> },
           { title: '结果', dataIndex: 'expression_result', width: 90, render: (result: 'true' | 'false' | 'unknown') => <Tag color={result === 'true' ? 'red' : result === 'unknown' ? 'orange' : 'default'}>{result === 'true' ? '候选' : result === 'unknown' ? '数据不足' : '不命中'}</Tag> },

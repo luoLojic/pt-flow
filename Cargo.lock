@@ -1946,6 +1946,7 @@ dependencies = [
  "pt-flow-db",
  "pt-flow-downloader",
  "pt-flow-site",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",

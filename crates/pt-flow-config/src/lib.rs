@@ -255,6 +255,8 @@ pub fn load_or_initialize(path: impl AsRef<Path>) -> Result<AppConfig, ConfigErr
 }
 
 pub fn write_atomic(path: impl AsRef<Path>, config: &AppConfig) -> Result<(), ConfigError> {
+    let value = serde_json::to_value(config)?;
+    validate_schema(&value)?;
     validate_semantics(config)?;
     let path = path.as_ref();
     if let Some(parent) = path.parent() {
@@ -663,5 +665,15 @@ mod tests {
         let mut errors = Vec::new();
         validate_expression(&expression, "/expression", &mut errors);
         assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn atomic_write_rejects_values_outside_schema_ranges() {
+        let path = test_path("invalid-write.json");
+        let mut config = AppConfig::default();
+        config.system.web_port = 0;
+        let error = write_atomic(&path, &config).unwrap_err().to_string();
+        assert!(error.contains("/system/web_port"), "{error}");
+        assert!(!path.exists());
     }
 }

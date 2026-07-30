@@ -40,7 +40,17 @@ struct AppState {
     config_path: PathBuf,
     config_revision: Arc<AtomicU64>,
     database: Database,
-    flow_lock: Arc<Mutex<()>>,
+    downloader_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+}
+
+impl AppState {
+    async fn downloader_lock(&self, downloader_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.downloader_locks.lock().await;
+        locks
+            .entry(downloader_id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
 }
 
 #[derive(RustEmbed)]
@@ -196,10 +206,12 @@ async fn main() -> Result<()> {
     let config = load_or_initialize(&config_path)
         .with_context(|| format!("failed to load {}", config_path.display()))?;
     let database = Database::connect(data_dir.join("pt-flow.db")).await?;
-    let initial_password =
-        std::env::var("PT_FLOW_ADMIN_PASSWORD").unwrap_or_else(|_| "adminadmin".to_owned());
-    validate_initial_password(&initial_password)?;
-    database.ensure_admin(&initial_password).await?;
+    if database.admin_account().await?.is_none() {
+        let initial_password =
+            std::env::var("PT_FLOW_ADMIN_PASSWORD").unwrap_or_else(|_| "adminadmin".to_owned());
+        validate_initial_password(&initial_password)?;
+        database.ensure_admin(&initial_password).await?;
+    }
 
     let address = format!("{}:{}", config.system.web_bind, config.system.web_port);
     let state = AppState {
@@ -207,7 +219,7 @@ async fn main() -> Result<()> {
         config_path,
         config_revision: Arc::new(AtomicU64::new(1)),
         database,
-        flow_lock: Arc::new(Mutex::new(())),
+        downloader_locks: Arc::new(Mutex::new(HashMap::new())),
     };
     tokio::spawn(run_scheduler(state.clone()));
     let app = router(state);
@@ -330,8 +342,18 @@ async fn submit_torrent(
     Json(input): Json<TorrentSubmitRequest>,
 ) -> Result<Json<SubmissionResult>, ApiError> {
     require_admin(&session).await?;
-    let _flow = state.flow_lock.lock().await;
     let config = state.config.read().await.clone();
+    let downloader_id = config
+        .download_rules
+        .iter()
+        .find(|rule| rule.id == input.rule_id)
+        .map(|rule| rule.downloader_id.clone())
+        .ok_or_else(|| ApiError::operation("自动下载规则不存在"))?;
+    let _flow = state
+        .downloader_lock(&downloader_id)
+        .await
+        .lock_owned()
+        .await;
     pt_flow_engine::submit_torrent(&config, &state.database, &input.rule_id, input.torrent)
         .await
         .map(Json)
@@ -344,8 +366,18 @@ async fn scan_rule_now(
     Path(rule_id): Path<String>,
 ) -> Result<Json<ScanReport>, ApiError> {
     require_admin(&session).await?;
-    let _flow = state.flow_lock.lock().await;
     let config = state.config.read().await.clone();
+    let downloader_id = config
+        .download_rules
+        .iter()
+        .find(|rule| rule.id == rule_id)
+        .map(|rule| rule.downloader_id.clone())
+        .ok_or_else(|| ApiError::operation("自动下载规则不存在"))?;
+    let _flow = state
+        .downloader_lock(&downloader_id)
+        .await
+        .lock_owned()
+        .await;
     pt_flow_engine::scan_rule(&config, &state.database, &rule_id)
         .await
         .map(Json)
@@ -358,8 +390,18 @@ async fn preview_deletion_policy(
     Path(policy_id): Path<String>,
 ) -> Result<Json<DeletionPreview>, ApiError> {
     require_admin(&session).await?;
-    let _flow = state.flow_lock.lock().await;
     let config = state.config.read().await.clone();
+    let downloader_id = config
+        .deletion_policies
+        .iter()
+        .find(|policy| policy.id == policy_id)
+        .map(|policy| policy.downloader_id.clone())
+        .ok_or_else(|| ApiError::operation("删除策略不存在"))?;
+    let _flow = state
+        .downloader_lock(&downloader_id)
+        .await
+        .lock_owned()
+        .await;
     pt_flow_engine::preview_deletion(&config, &state.database, &policy_id)
         .await
         .map(Json)
@@ -405,38 +447,11 @@ async fn run_scheduler(state: AppState) {
             ) {
                 continue;
             }
-            let _flow = state.flow_lock.lock().await;
-            let current_config = state.config.read().await.clone();
-            if !automatic_reclaim_enabled(&current_config, &policy.downloader_id) {
-                continue;
-            }
-            match pt_flow_engine::reclaim_downloader(
-                &current_config,
-                &state.database,
-                &policy.downloader_id,
-            )
-            .await
-            {
-                Ok(report) => {
-                    info!(downloader_id = %report.downloader_id, state = ?report.state, free_space_bytes = report.free_space_bytes, threshold_bytes = report.threshold_bytes, candidates = report.candidate_count, deleted = report.deleted, failed = report.failed, "space reclaim check completed");
-                }
-                Err(error) => {
-                    error!(downloader_id = %policy.downloader_id, %error, "space reclaim check failed");
-                    let detail = json!({ "error": format!("{error:#}") }).to_string();
-                    let _ = state
-                        .database
-                        .audit(
-                            "error",
-                            "reclaim",
-                            Some(&policy.downloader_id),
-                            None,
-                            None,
-                            "磁盘空间回收检查失败",
-                            Some(&detail),
-                        )
-                        .await;
-                }
-            }
+            let task_state = state.clone();
+            let downloader_id = policy.downloader_id.clone();
+            tokio::spawn(async move {
+                run_scheduled_reclaim(task_state, downloader_id).await;
+            });
         }
 
         if state.database.global_paused().await.unwrap_or(true) {
@@ -460,54 +475,108 @@ async fn run_scheduler(state: AppState) {
             ) {
                 continue;
             }
-            let _flow = state.flow_lock.lock().await;
-            let current_config = state.config.read().await.clone();
-            if !automatic_scan_enabled(&current_config, &rule.id) {
-                continue;
-            }
-            match pt_flow_engine::scan_rule(&current_config, &state.database, &rule.id).await {
-                Ok(report) => {
-                    info!(rule_id = %rule.id, inspected = report.inspected, eligible = report.eligible, added = report.added, skipped = report.skipped, failed = report.failed, "automatic scan completed");
-                    let detail = json!({
-                        "rule_id": rule.id,
-                        "inspected": report.inspected,
-                        "eligible": report.eligible,
-                        "added": report.added,
-                        "skipped": report.skipped,
-                        "failed": report.failed,
-                    })
-                    .to_string();
-                    let _ = state
-                        .database
-                        .audit(
-                            "info",
-                            "scheduler",
-                            Some(&rule.downloader_id),
-                            Some(&rule.site_account_id),
-                            None,
-                            "自动扫描完成",
-                            Some(&detail),
-                        )
-                        .await;
-                }
-                Err(error) => {
-                    error!(rule_id = %rule.id, %error, "automatic scan failed");
-                    let detail =
-                        json!({ "rule_id": rule.id, "error": format!("{error:#}") }).to_string();
-                    let _ = state
-                        .database
-                        .audit(
-                            "error",
-                            "scheduler",
-                            Some(&rule.downloader_id),
-                            Some(&rule.site_account_id),
-                            None,
-                            "自动扫描失败",
-                            Some(&detail),
-                        )
-                        .await;
-                }
-            }
+            let task_state = state.clone();
+            let rule_id = rule.id.clone();
+            tokio::spawn(async move {
+                run_scheduled_scan(task_state, rule_id).await;
+            });
+        }
+    }
+}
+
+async fn run_scheduled_reclaim(state: AppState, downloader_id: String) {
+    let lock = state.downloader_lock(&downloader_id).await;
+    let Ok(_flow) = lock.try_lock_owned() else {
+        return;
+    };
+    let current_config = state.config.read().await.clone();
+    if !automatic_reclaim_enabled(&current_config, &downloader_id) {
+        return;
+    }
+    match pt_flow_engine::reclaim_downloader(&current_config, &state.database, &downloader_id).await
+    {
+        Ok(report) => {
+            info!(downloader_id = %report.downloader_id, state = ?report.state, free_space_bytes = report.free_space_bytes, threshold_bytes = report.threshold_bytes, candidates = report.candidate_count, deleted = report.deleted, failed = report.failed, "space reclaim check completed");
+        }
+        Err(error) => {
+            error!(%downloader_id, %error, "space reclaim check failed");
+            let detail = json!({ "error": format!("{error:#}") }).to_string();
+            let _ = state
+                .database
+                .audit(
+                    "error",
+                    "reclaim",
+                    Some(&downloader_id),
+                    None,
+                    None,
+                    "磁盘空间回收检查失败",
+                    Some(&detail),
+                )
+                .await;
+        }
+    }
+}
+
+async fn run_scheduled_scan(state: AppState, rule_id: String) {
+    let current_config = state.config.read().await.clone();
+    let Some(rule) = current_config
+        .download_rules
+        .iter()
+        .find(|rule| rule.id == rule_id)
+        .cloned()
+    else {
+        return;
+    };
+    let lock = state.downloader_lock(&rule.downloader_id).await;
+    let Ok(_flow) = lock.try_lock_owned() else {
+        return;
+    };
+    let current_config = state.config.read().await.clone();
+    if !automatic_scan_enabled(&current_config, &rule_id)
+        || state.database.global_paused().await.unwrap_or(true)
+    {
+        return;
+    }
+    match pt_flow_engine::scan_rule(&current_config, &state.database, &rule_id).await {
+        Ok(report) => {
+            info!(%rule_id, inspected = report.inspected, eligible = report.eligible, added = report.added, skipped = report.skipped, failed = report.failed, "automatic scan completed");
+            let detail = json!({
+                "rule_id": rule_id,
+                "inspected": report.inspected,
+                "eligible": report.eligible,
+                "added": report.added,
+                "skipped": report.skipped,
+                "failed": report.failed,
+            })
+            .to_string();
+            let _ = state
+                .database
+                .audit(
+                    "info",
+                    "scheduler",
+                    Some(&rule.downloader_id),
+                    Some(&rule.site_account_id),
+                    None,
+                    "自动扫描完成",
+                    Some(&detail),
+                )
+                .await;
+        }
+        Err(error) => {
+            error!(%rule_id, %error, "automatic scan failed");
+            let detail = json!({ "rule_id": rule_id, "error": format!("{error:#}") }).to_string();
+            let _ = state
+                .database
+                .audit(
+                    "error",
+                    "scheduler",
+                    Some(&rule.downloader_id),
+                    Some(&rule.site_account_id),
+                    None,
+                    "自动扫描失败",
+                    Some(&detail),
+                )
+                .await;
         }
     }
 }
@@ -709,6 +778,11 @@ async fn change_password(
             message: "当前密码不正确".to_owned(),
         });
     }
+    state
+        .database
+        .delete_admin_sessions(1)
+        .await
+        .map_err(ApiError::internal)?;
     session.flush().await.map_err(ApiError::internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -745,7 +819,6 @@ async fn resume_automatic_tasks(
     session: Session,
 ) -> Result<StatusCode, ApiError> {
     require_admin(&session).await?;
-    let _flow = state.flow_lock.lock().await;
     state
         .database
         .set_global_paused(false)
@@ -926,6 +999,37 @@ mod tests {
         let merged = merge_saved_secrets(redacted, &current);
         assert_eq!(merged.sites[0].credentials["token"], "secret-token");
         assert_eq!(merged.downloaders[0].password, "secret-password");
+    }
+
+    #[tokio::test]
+    async fn downloader_locks_isolate_independent_instances() {
+        let path =
+            std::env::temp_dir().join(format!("pt-flow-web-locks-{}.sqlite", std::process::id()));
+        let _ = tokio::fs::remove_file(&path).await;
+        let database = Database::connect(&path).await.unwrap();
+        let state = AppState {
+            config: Arc::new(RwLock::new(AppConfig::default())),
+            config_path: path.with_extension("json"),
+            config_revision: Arc::new(AtomicU64::new(1)),
+            database: database.clone(),
+            downloader_locks: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        let first = state.downloader_lock("first").await;
+        let _first_guard = first.clone().lock_owned().await;
+        assert!(first.try_lock_owned().is_err());
+        assert!(
+            state
+                .downloader_lock("second")
+                .await
+                .try_lock_owned()
+                .is_ok()
+        );
+
+        database.pool().close().await;
+        let _ = tokio::fs::remove_file(&path).await;
+        let _ = tokio::fs::remove_file(path.with_extension("sqlite-wal")).await;
+        let _ = tokio::fs::remove_file(path.with_extension("sqlite-shm")).await;
     }
 
     fn site(token: &str) -> SiteAccountConfig {

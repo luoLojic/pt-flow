@@ -1,4 +1,4 @@
-import { Button, Form, Input, InputNumber, Switch } from 'antd'
+import { Alert, Button, Form, Input, InputNumber, Switch } from 'antd'
 import { Save } from 'lucide-react'
 import type { SystemConfig } from '../api'
 import { ConfigError, ConfigLoading, PageHeader } from '../components'
@@ -23,6 +23,7 @@ export default function SettingsPage() {
         </section>
         <section className="settings-section">
           <h3>区域与服务</h3>
+          <Alert className="form-alert" type="info" showIcon message="监听地址和 Web 端口将在重启 pt-flow 后生效" />
           <div className="form-grid"><Form.Item name="timezone" label="时区" rules={[{ required: true, pattern: /^[^/]+\/[^/]+$/ }]}><Input /></Form.Item><Form.Item name="web_port" label="Web 端口" rules={[{ required: true }]}><InputNumber min={1} max={65535} precision={0} className="full-input" /></Form.Item></div>
           <Form.Item name="web_bind" label="监听地址" rules={[{ required: true }]}><Input /></Form.Item>
         </section>
@@ -31,4 +32,3 @@ export default function SettingsPage() {
     </>
   )
 }
-

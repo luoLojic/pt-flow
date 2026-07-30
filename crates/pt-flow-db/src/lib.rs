@@ -270,7 +270,14 @@ impl Database {
         let mut transaction = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO managed_torrent (downloader_id, infohash, site_plugin_id, site_torrent_id, rule_id, added_at, state, add_attempts, add_final_failed) \
-             VALUES (?, ?, ?, ?, ?, ?, 'active', ?, 0)",
+             VALUES (?, ?, ?, ?, ?, ?, 'active', ?, 0) \
+             ON CONFLICT(downloader_id, infohash) DO UPDATE SET \
+             site_plugin_id = excluded.site_plugin_id, site_torrent_id = excluded.site_torrent_id, \
+             rule_id = excluded.rule_id, \
+             added_at = CASE WHEN managed_torrent.state = 'active' THEN managed_torrent.added_at ELSE excluded.added_at END, \
+             first_seen_complete_at = CASE WHEN managed_torrent.state = 'active' THEN managed_torrent.first_seen_complete_at ELSE NULL END, \
+             state = 'active', \
+             add_attempts = excluded.add_attempts, add_final_failed = 0",
         )
         .bind(downloader_id)
         .bind(infohash.to_ascii_lowercase())
@@ -282,7 +289,8 @@ impl Database {
         .execute(&mut *transaction)
         .await?;
         sqlx::query(
-            "INSERT INTO site_download_history (site_plugin_id, site_torrent_id, first_success_at) VALUES (?, ?, ?)",
+            "INSERT INTO site_download_history (site_plugin_id, site_torrent_id, first_success_at) VALUES (?, ?, ?) \
+             ON CONFLICT(site_plugin_id, site_torrent_id) DO NOTHING",
         )
         .bind(site_plugin_id)
         .bind(site_torrent_id)
@@ -375,6 +383,14 @@ impl Database {
         .bind(infohash)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    pub async fn delete_admin_sessions(&self, admin_id: i64) -> Result<(), DatabaseError> {
+        sqlx::query("DELETE FROM session WHERE admin_id = ?")
+            .bind(admin_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -719,6 +735,94 @@ mod tests {
             .unwrap();
         assert_eq!(reactivated.added_at, 456);
         assert_eq!(reactivated.state, "active");
+
+        db.pool().close().await;
+        let _ = tokio::fs::remove_file(&path).await;
+        let _ = tokio::fs::remove_file(path.with_extension("sqlite-wal")).await;
+        let _ = tokio::fs::remove_file(path.with_extension("sqlite-shm")).await;
+    }
+
+    #[tokio::test]
+    async fn successful_add_reactivates_existing_hash_and_keeps_history_idempotent() {
+        let path = std::env::temp_dir().join(format!(
+            "pt-flow-successful-add-upsert-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_file(&path).await;
+        let db = Database::connect(&path).await.unwrap();
+        let hash = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+        db.record_successful_add("downloader", hash, "site", "torrent", "rule", 1)
+            .await
+            .unwrap();
+        db.mark_managed_complete("downloader", hash, Some(123))
+            .await
+            .unwrap();
+        let original = db
+            .active_managed_torrent("downloader", hash)
+            .await
+            .unwrap()
+            .unwrap();
+        db.record_successful_add("downloader", hash, "site", "torrent", "rule-2", 2)
+            .await
+            .unwrap();
+        let reconciled = db
+            .active_managed_torrent("downloader", hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reconciled.added_at, original.added_at);
+        assert_eq!(reconciled.first_seen_complete_at, Some(123));
+        db.mark_managed_deleted("downloader", hash).await.unwrap();
+        db.record_successful_add("downloader", hash, "site", "torrent", "rule-3", 3)
+            .await
+            .unwrap();
+
+        let record = db
+            .active_managed_torrent("downloader", hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.rule_id, "rule-3");
+        assert_eq!(record.first_seen_complete_at, None);
+        let history_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM site_download_history")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(history_count, 1);
+
+        db.pool().close().await;
+        let _ = tokio::fs::remove_file(&path).await;
+        let _ = tokio::fs::remove_file(path.with_extension("sqlite-wal")).await;
+        let _ = tokio::fs::remove_file(path.with_extension("sqlite-shm")).await;
+    }
+
+    #[tokio::test]
+    async fn deleting_admin_sessions_invalidates_every_login() {
+        let path = std::env::temp_dir().join(format!(
+            "pt-flow-session-invalidation-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_file(&path).await;
+        let db = Database::connect(&path).await.unwrap();
+        db.ensure_admin("initial-password").await.unwrap();
+        for id in ["session-a", "session-b"] {
+            sqlx::query(
+                "INSERT INTO session (id, admin_id, data_json, expires_at) VALUES (?, 1, '{}', ?)",
+            )
+            .bind(id)
+            .bind(utc_now_seconds() + 3600)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+
+        db.delete_admin_sessions(1).await.unwrap();
+
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0);
 
         db.pool().close().await;
         let _ = tokio::fs::remove_file(&path).await;

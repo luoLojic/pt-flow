@@ -23,7 +23,9 @@ export default function RulesPage() {
   const scan = useMutation({
     mutationFn: api.scanRule,
     onMutate: setScanningId,
-    onSuccess: (result) => message.success(`扫描完成：检索 ${result.inspected} 个，新增 ${result.added} 个，失败 ${result.failed} 个`),
+    onSuccess: (result) => result.skip_reason
+      ? message.warning(`扫描未执行：${result.skip_reason}`)
+      : message.success(`扫描完成：检索 ${result.inspected} 个，新增 ${result.added} 个，失败 ${result.failed} 个`),
     onError: (error: ApiError) => message.error(error.message),
     onSettled: () => setScanningId(undefined),
   })

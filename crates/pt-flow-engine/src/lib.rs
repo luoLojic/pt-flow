@@ -1,6 +1,7 @@
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
+    sync::Arc,
     time::Duration,
 };
 
@@ -11,7 +12,7 @@ use pt_flow_config::{
     SiteAccountConfig, SortConfig, SortField,
 };
 use pt_flow_core::{InstanceState, Tri, utc_now_seconds};
-use pt_flow_db::{Database, ManagedTorrentRecord};
+use pt_flow_db::{AddAttemptRecord, Database, ManagedTorrentRecord};
 use pt_flow_downloader::{
     AddTorrentRequest, Downloader, DownloaderError, MANAGED_CATEGORY, QbittorrentAdapter,
     TorrentView, torrent_infohash,
@@ -24,6 +25,14 @@ const MANUAL_CATEGORY_SITE_PLUGIN_ID: &str = "manual-qb-category";
 const MANUAL_CATEGORY_RULE_ID: &str = "manual-category";
 const ADD_CONFIRM_ATTEMPTS: usize = 5;
 const ADD_CONFIRM_INTERVAL: Duration = Duration::from_millis(300);
+const ADD_CLAIM_LEASE_SECS: i64 = 120;
+const ADD_PENDING_RETRY_SECS: i64 = 30;
+
+pub type FlowGuard = Arc<dyn Fn() -> bool + Send + Sync>;
+
+fn always_continue() -> FlowGuard {
+    Arc::new(|| true)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EvaluatedTorrent {
@@ -57,6 +66,7 @@ pub struct ScanReport {
     pub added: usize,
     pub skipped: usize,
     pub failed: usize,
+    pub skip_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -124,6 +134,7 @@ enum DeleteAttemptOutcome {
     Deleted,
     DefiniteFailure(String),
     ConnectivityFailure(String),
+    Unknown(String),
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +177,26 @@ pub async fn downloader_status(
         free_space_bytes: Some(info.free_space_bytes),
         error: None,
     })
+}
+
+pub async fn sync_downloader_state(
+    config: &AppConfig,
+    database: &Database,
+    downloader_id: &str,
+) -> Result<usize> {
+    let configured = enabled_downloader(config, downloader_id)?;
+    let adapter = downloader(configured)?;
+    let evaluated = load_evaluated_managed(
+        database,
+        configured,
+        adapter.as_ref(),
+        None,
+        utc_now_seconds(),
+        true,
+    )
+    .await
+    .context("同步 pt-flow 分类任务状态失败")?;
+    Ok(evaluated.len())
 }
 
 pub async fn test_site_connection(config: &AppConfig, site_id: &str) -> Result<()> {
@@ -220,6 +251,19 @@ pub async fn submit_torrent(
     rule_id: &str,
     torrent: NormalizedTorrent,
 ) -> Result<SubmissionResult> {
+    submit_torrent_guarded(config, database, rule_id, torrent, &always_continue()).await
+}
+
+pub async fn submit_torrent_guarded(
+    config: &AppConfig,
+    database: &Database,
+    rule_id: &str,
+    torrent: NormalizedTorrent,
+    guard: &FlowGuard,
+) -> Result<SubmissionResult> {
+    if !guard() {
+        return Ok(skipped("配置已更新，本次提交已取消"));
+    }
     if database.global_paused().await? {
         return Ok(skipped(
             "自动任务已因删除失败进入全局暂停，请先检查并手工恢复",
@@ -228,6 +272,16 @@ pub async fn submit_torrent(
     let rule = enabled_rule(config, rule_id)?;
     let site = enabled_site(config, &rule.site_account_id)?;
     let downloader_config = enabled_downloader(config, &rule.downloader_id)?;
+    let downloader = downloader(downloader_config)?;
+    reconcile_add_attempt(
+        database,
+        site,
+        rule,
+        downloader_config,
+        downloader.as_ref(),
+        &torrent.id,
+    )
+    .await?;
     let evaluated = evaluate_with_history(database, site, Some(rule), torrent.clone()).await?;
     if !evaluated.eligible {
         return Ok(SubmissionResult {
@@ -237,7 +291,6 @@ pub async fn submit_torrent(
         });
     }
 
-    let downloader = downloader(downloader_config)?;
     downloader
         .apply_global_limits(
             downloader_config.global_upload_limit_bytes_per_sec,
@@ -264,40 +317,22 @@ pub async fn submit_torrent(
     }
 
     let plugin = site_plugin(site)?;
+    if !guard() {
+        return Ok(skipped("配置已更新，本次提交已取消"));
+    }
     let bytes = plugin
         .fetch_torrent(&torrent.id)
         .await
         .context("下载种子文件失败")?;
     let infohash = torrent_infohash(&bytes).context("种子文件解析失败")?;
-    if let Some(existing) = downloader
+    if downloader
         .find_by_infohash(&infohash)
         .await
         .context("提交前检查重复任务失败")?
+        .is_some()
     {
-        if existing.category == MANAGED_CATEGORY {
-            let previous_attempts = database
-                .add_attempt_status(&site.plugin_id, &torrent.id)
-                .await?
-                .attempts;
-            database
-                .record_successful_add(
-                    &downloader_config.id,
-                    &infohash,
-                    &site.plugin_id,
-                    &torrent.id,
-                    &rule.id,
-                    previous_attempts.saturating_add(1),
-                )
-                .await
-                .context("对账已存在任务时写入管理记录失败")?;
-            return Ok(SubmissionResult {
-                added: false,
-                message: "下载器中已存在 pt-flow 任务，已补齐管理和去重记录".to_owned(),
-                infohash: Some(infohash),
-            });
-        }
         return Ok(skipped(
-            "下载器中已存在相同 infohash；为避免接管非 pt-flow 任务，本次未提交",
+            "下载器中已存在相同 infohash；没有匹配的待确认记录，不会改写原任务归属",
         ));
     }
     let free = downloader
@@ -306,6 +341,25 @@ pub async fn submit_torrent(
         .context("提交前无法读取下载器磁盘空间")?;
     if free <= downloader_config.free_space_threshold_bytes {
         return Ok(skipped("提交前磁盘空间已达到阈值"));
+    }
+    if !database
+        .try_claim_add(
+            &site.plugin_id,
+            &torrent.id,
+            &downloader_config.id,
+            &rule.id,
+            &infohash,
+            ADD_CLAIM_LEASE_SECS,
+        )
+        .await?
+    {
+        return Ok(skipped("该站点种子正在由其他流程提交或等待结果确认"));
+    }
+    if !guard() {
+        database
+            .release_add_claim(&site.plugin_id, &torrent.id)
+            .await?;
+        return Ok(skipped("配置已更新，本次提交已取消"));
     }
 
     let request = AddTorrentRequest {
@@ -325,62 +379,61 @@ pub async fn submit_torrent(
             .or(downloader_config.default_torrent_download_limit_bytes_per_sec),
     };
     let add_result = downloader.add_torrent(request).await;
-    let confirmed = match add_result {
-        Ok(returned_hash) => confirm_managed_torrent(
+    let (confirmed, pending_reason) = match add_result {
+        Ok(returned_hash) => match confirm_managed_torrent(
             downloader.as_ref(),
             &returned_hash,
             ADD_CONFIRM_ATTEMPTS,
             ADD_CONFIRM_INTERVAL,
         )
         .await
-        .context("提交结果复查失败")?,
-        Err(error) => {
-            let found = confirm_managed_torrent(
-                downloader.as_ref(),
-                &infohash,
-                ADD_CONFIRM_ATTEMPTS,
-                ADD_CONFIRM_INTERVAL,
-            )
-            .await
-            .context("提交请求失败且结果无法确认，本轮不计为确定失败")?;
-            if !found {
-                let status = database
-                    .record_add_failure(
-                        &site.plugin_id,
-                        &torrent.id,
-                        &downloader_config.id,
-                        &rule.id,
-                        Some(&infohash),
-                        &error.to_string(),
-                    )
-                    .await?;
-                let suffix = if status.final_failed {
-                    "，已连续失败 3 次，后续自动扫描不再重试"
-                } else {
-                    "，下次扫描将继续重试"
-                };
-                bail!("提交下载器失败: {error}{suffix}");
-            }
-            true
-        }
+        {
+            Ok(found) => (
+                found,
+                "qBittorrent 接受了请求，但任务尚未在 pt-flow 分类中可见".to_owned(),
+            ),
+            Err(error) => (false, format!("提交后无法确认任务状态: {error}")),
+        },
+        Err(error) => match confirm_managed_torrent(
+            downloader.as_ref(),
+            &infohash,
+            ADD_CONFIRM_ATTEMPTS,
+            ADD_CONFIRM_INTERVAL,
+        )
+        .await
+        {
+            Ok(found) => (found, format!("提交请求返回错误且任务尚不可见: {error}")),
+            Err(confirm_error) => (
+                false,
+                format!("提交请求和结果确认均失败: {error}; {confirm_error}"),
+            ),
+        },
     };
     if !confirmed {
-        let status = database
-            .record_add_failure(
+        database
+            .mark_add_pending(
                 &site.plugin_id,
                 &torrent.id,
-                &downloader_config.id,
-                &rule.id,
-                Some(&infohash),
-                "qBittorrent 接受了请求，但在 pt-flow 分类中未找到该任务",
+                &pending_reason,
+                ADD_PENDING_RETRY_SECS,
             )
             .await?;
-        let suffix = if status.final_failed {
-            "，已停止自动重试"
-        } else {
-            ""
-        };
-        bail!("qBittorrent 未确认添加成功{suffix}");
+        database
+            .audit(
+                "warning",
+                "scan",
+                Some(&downloader_config.id),
+                Some(&site.id),
+                Some(&infohash),
+                "种子提交结果待确认",
+                Some(&serde_json::json!({ "reason": pending_reason }).to_string()),
+            )
+            .await?;
+        return Ok(SubmissionResult {
+            added: false,
+            message: "提交结果尚未确认，系统会在后续扫描中自动对账，不会立即重复添加".to_owned(),
+            infohash: Some(infohash),
+        });
     }
 
     let previous_attempts = database
@@ -410,26 +463,71 @@ pub async fn submit_torrent(
         )
         .await?;
     info!(rule_id = %rule.id, site_id = %site.id, downloader_id = %downloader_config.id, %infohash, "torrent added");
-    if let Err(error) = reclaim_downloader(config, database, &downloader_config.id).await {
-        warn!(downloader_id = %downloader_config.id, %error, "post-add space reclaim check failed");
-        let detail = serde_json::json!({ "error": format!("{error:#}") }).to_string();
-        let _ = database
-            .audit(
-                "error",
-                "reclaim",
-                Some(&downloader_config.id),
-                Some(&site.id),
-                Some(&infohash),
-                "添加后磁盘空间检查失败",
-                Some(&detail),
-            )
-            .await;
-    }
     Ok(SubmissionResult {
         added: true,
         message: "已提交到下载器，并写入永久去重记录".to_owned(),
         infohash: Some(infohash),
     })
+}
+
+async fn reconcile_add_attempt(
+    database: &Database,
+    site: &SiteAccountConfig,
+    rule: &DownloadRuleConfig,
+    downloader_config: &DownloaderConfig,
+    downloader: &dyn Downloader,
+    site_torrent_id: &str,
+) -> Result<()> {
+    let Some(attempt) = database
+        .add_attempt_record(&site.plugin_id, site_torrent_id)
+        .await?
+    else {
+        return Ok(());
+    };
+    if attempt.downloader_id != downloader_config.id || attempt.rule_id != rule.id {
+        return Ok(());
+    }
+    let Some(infohash) = attempt.infohash.as_deref() else {
+        return Ok(());
+    };
+    match downloader.find_by_infohash(infohash).await {
+        Ok(Some(existing)) if existing.category == MANAGED_CATEGORY => {
+            database
+                .record_successful_add(
+                    &attempt.downloader_id,
+                    infohash,
+                    &attempt.site_plugin_id,
+                    &attempt.site_torrent_id,
+                    &attempt.rule_id,
+                    attempt.attempts.saturating_add(1),
+                )
+                .await
+                .context("待确认任务已出现，但管理记录对账失败")?;
+        }
+        Ok(_) if add_attempt_expired(&attempt) && attempt.state != "failed" => {
+            database
+                .record_add_failure(
+                    &attempt.site_plugin_id,
+                    &attempt.site_torrent_id,
+                    &attempt.downloader_id,
+                    &attempt.rule_id,
+                    Some(infohash),
+                    "待确认窗口结束后仍未在 pt-flow 分类中找到任务",
+                )
+                .await?;
+        }
+        Ok(_) => {}
+        Err(error) => {
+            warn!(downloader_id = %attempt.downloader_id, %infohash, %error, "pending add reconciliation could not query downloader");
+        }
+    }
+    Ok(())
+}
+
+fn add_attempt_expired(attempt: &AddAttemptRecord) -> bool {
+    attempt
+        .lease_expires_at
+        .is_some_and(|deadline| deadline <= utc_now_seconds())
 }
 
 async fn confirm_managed_torrent(
@@ -458,8 +556,22 @@ pub async fn scan_rule(
     database: &Database,
     rule_id: &str,
 ) -> Result<ScanReport> {
+    scan_rule_guarded(config, database, rule_id, &always_continue()).await
+}
+
+pub async fn scan_rule_guarded(
+    config: &AppConfig,
+    database: &Database,
+    rule_id: &str,
+    guard: &FlowGuard,
+) -> Result<ScanReport> {
+    if !guard() {
+        return Ok(skipped_scan("配置已更新，本次扫描已取消"));
+    }
     if database.global_paused().await? {
-        return Ok(ScanReport::default());
+        return Ok(skipped_scan(
+            "自动任务已因删除失败进入全局暂停，请先检查并手工恢复",
+        ));
     }
     let rule = enabled_rule(config, rule_id)?;
     let site = enabled_site(config, &rule.site_account_id)?;
@@ -470,11 +582,16 @@ pub async fn scan_rule(
         .await
         .context("自动扫描前无法读取下载器磁盘空间")?;
     if free <= downloader_config.free_space_threshold_bytes {
-        let reclaim = reclaim_downloader(config, database, &downloader_config.id).await?;
+        let reclaim =
+            reclaim_downloader_guarded(config, database, &downloader_config.id, guard).await?;
         if reclaim.global_paused
             || reclaim.free_space_bytes <= downloader_config.free_space_threshold_bytes
         {
-            return Ok(ScanReport::default());
+            return Ok(skipped_scan(if reclaim.global_paused {
+                "磁盘回收触发全局暂停，本次扫描未继续"
+            } else {
+                "下载器剩余空间仍未恢复到阈值以上，本次扫描未继续"
+            }));
         }
     }
     let active = downloader
@@ -486,13 +603,16 @@ pub async fn scan_rule(
         .count();
     let available_slots = (rule.max_concurrent_downloads as usize).saturating_sub(active);
     if available_slots == 0 {
-        return Ok(ScanReport::default());
+        return Ok(skipped_scan("未完成任务数已达到规则并发上限"));
     }
     let plugin = site_plugin(site)?;
     let mut report = ScanReport::default();
     let mut candidates = Vec::new();
     let mut seen_candidates = HashSet::new();
     for page in 1..=site.max_pages.max(1) {
+        if !guard() {
+            break;
+        }
         let result = plugin
             .search_page(None, page, 100)
             .await
@@ -512,20 +632,30 @@ pub async fn scan_rule(
         }
     }
     candidates.sort_by_key(|torrent| std::cmp::Reverse(torrent.published_at.unwrap_or(i64::MIN)));
-    let mut attempted_submission = false;
     for torrent in candidates {
+        if !guard() {
+            break;
+        }
+        reconcile_add_attempt(
+            database,
+            site,
+            rule,
+            downloader_config,
+            downloader.as_ref(),
+            &torrent.id,
+        )
+        .await?;
         let evaluated = evaluate_with_history(database, site, Some(rule), torrent.clone()).await?;
         if !evaluated.eligible {
             report.skipped += 1;
             continue;
         }
         report.eligible += 1;
-        if attempted_submission && site.request_interval_secs > 0 {
+        if site.request_interval_secs > 0 {
             tokio::time::sleep(Duration::from_secs(site.request_interval_secs)).await;
         }
-        attempted_submission = true;
         let torrent_id = torrent.id.clone();
-        match submit_torrent(config, database, rule_id, torrent).await {
+        match submit_torrent_guarded(config, database, rule_id, torrent, guard).await {
             Ok(result) if result.added => {
                 report.added += 1;
                 if report.added >= available_slots {
@@ -618,6 +748,15 @@ pub async fn reclaim_downloader(
     database: &Database,
     downloader_id: &str,
 ) -> Result<ReclaimReport> {
+    reclaim_downloader_guarded(config, database, downloader_id, &always_continue()).await
+}
+
+pub async fn reclaim_downloader_guarded(
+    config: &AppConfig,
+    database: &Database,
+    downloader_id: &str,
+    guard: &FlowGuard,
+) -> Result<ReclaimReport> {
     let downloader_config = enabled_downloader(config, downloader_id)?;
     if database.global_paused().await? {
         return Ok(ReclaimReport {
@@ -635,22 +774,43 @@ pub async fn reclaim_downloader(
         policy.downloader_id == downloader_id && policy.enabled && policy.expression.is_some()
     });
     let downloader = downloader(downloader_config)?;
-    reclaim_with_downloader(
+    reclaim_with_downloader_guarded(
         config,
         database,
         downloader_config,
         policy,
         downloader.as_ref(),
+        guard,
     )
     .await
 }
 
+#[cfg(test)]
 async fn reclaim_with_downloader(
     config: &AppConfig,
     database: &Database,
     downloader_config: &DownloaderConfig,
     policy: Option<&DeletionPolicyConfig>,
     downloader: &dyn Downloader,
+) -> Result<ReclaimReport> {
+    reclaim_with_downloader_guarded(
+        config,
+        database,
+        downloader_config,
+        policy,
+        downloader,
+        &always_continue(),
+    )
+    .await
+}
+
+async fn reclaim_with_downloader_guarded(
+    config: &AppConfig,
+    database: &Database,
+    downloader_config: &DownloaderConfig,
+    policy: Option<&DeletionPolicyConfig>,
+    downloader: &dyn Downloader,
+    guard: &FlowGuard,
 ) -> Result<ReclaimReport> {
     if let Err(error) = downloader
         .apply_global_limits(
@@ -708,6 +868,21 @@ async fn reclaim_with_downloader(
 
     for (candidate_index, candidate) in evaluated.into_iter().enumerate() {
         let candidate_position = candidate_index + 1;
+        if !guard() {
+            report.state = InstanceState::RuleSuspended;
+            database
+                .audit(
+                    "info",
+                    "reclaim",
+                    Some(&downloader_config.id),
+                    None,
+                    None,
+                    "配置已更新，本轮磁盘回收停止",
+                    None,
+                )
+                .await?;
+            break;
+        }
         if database.global_paused().await? {
             report.global_paused = true;
             break;
@@ -794,6 +969,27 @@ async fn reclaim_with_downloader(
                 warn!(downloader_id = %downloader_config.id, infohash = %current.hash, %reason, "reclaim stopped because downloader became unavailable");
                 break;
             }
+            DeleteAttemptOutcome::Unknown(reason) => {
+                report.state = InstanceState::SpaceUnknown;
+                let detail = serde_json::json!({
+                    "reason": reason,
+                    "candidate": &candidate_detail,
+                })
+                .to_string();
+                database
+                    .audit(
+                        "warning",
+                        "reclaim",
+                        Some(&downloader_config.id),
+                        None,
+                        Some(&current.hash),
+                        "删除结果无法确认，本轮停止回收且不计入删除熔断",
+                        Some(&detail),
+                    )
+                    .await?;
+                warn!(downloader_id = %downloader_config.id, infohash = %current.hash, %reason, "reclaim stopped because delete result is unknown");
+                break;
+            }
             DeleteAttemptOutcome::DefiniteFailure(reason) => {
                 report.failed += 1;
                 let failure_count = database
@@ -853,7 +1049,11 @@ async fn reclaim_with_downloader(
         }
     }
 
-    if !report.global_paused && report.state != InstanceState::Offline {
+    if !report.global_paused
+        && report.state != InstanceState::Offline
+        && report.state != InstanceState::RuleSuspended
+        && report.state != InstanceState::SpaceUnknown
+    {
         report.state = InstanceState::WaitingNoCandidate;
     }
     Ok(report)
@@ -875,9 +1075,7 @@ fn classify_delete_outcome(
         (Ok(()), Err(error)) if error.is_connectivity_failure() => {
             DeleteAttemptOutcome::ConnectivityFailure(format!("删除结果无法确认: {error}"))
         }
-        (Ok(()), Err(error)) => {
-            DeleteAttemptOutcome::DefiniteFailure(format!("删除结果无法确认: {error}"))
-        }
+        (Ok(()), Err(error)) => DeleteAttemptOutcome::Unknown(format!("删除结果无法确认: {error}")),
         (Err(delete_error), Err(confirm_error))
             if delete_error.is_connectivity_failure()
                 || confirm_error.is_connectivity_failure() =>
@@ -886,7 +1084,7 @@ fn classify_delete_outcome(
                 "删除请求失败且结果无法确认: {delete_error}; {confirm_error}"
             ))
         }
-        (Err(delete_error), Err(confirm_error)) => DeleteAttemptOutcome::DefiniteFailure(format!(
+        (Err(delete_error), Err(confirm_error)) => DeleteAttemptOutcome::Unknown(format!(
             "删除请求失败且结果无法确认: {delete_error}; {confirm_error}"
         )),
     }
@@ -1206,6 +1404,8 @@ async fn evaluate_with_history(
     }
     if attempt.final_failed {
         rejection_reasons.push("提交已失败 3 次，自动重试已停止".to_owned());
+    } else if attempt.pending_confirmation {
+        rejection_reasons.push("上一次提交结果仍在等待确认".to_owned());
     }
     Ok(EvaluatedTorrent {
         eligible: rejection_reasons.is_empty(),
@@ -1319,6 +1519,7 @@ fn site_plugin(site: &SiteAccountConfig) -> Result<Box<dyn SitePlugin>> {
         "mteam" => Ok(Box::new(MTeamPlugin::new(
             site.base_url.clone(),
             site.credentials.get("token").cloned().unwrap_or_default(),
+            Duration::from_secs(site.request_interval_secs),
         )?)),
         "carpt" => Ok(Box::new(CarptPlugin::new(
             site.base_url.clone(),
@@ -1349,10 +1550,17 @@ fn skipped(message: &str) -> SubmissionResult {
     }
 }
 
+fn skipped_scan(reason: &str) -> ScanReport {
+    ScanReport {
+        skip_reason: Some(reason.to_owned()),
+        ..ScanReport::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::VecDeque,
+        collections::{BTreeMap, VecDeque},
         sync::{
             Arc, Mutex,
             atomic::{AtomicUsize, Ordering as AtomicOrdering},
@@ -1375,6 +1583,7 @@ mod tests {
         torrents: Arc<Mutex<Vec<TorrentView>>>,
         deleted: Arc<Mutex<Vec<String>>>,
         delete_error_status: Option<reqwest::StatusCode>,
+        confirmation_error_status: Option<reqwest::StatusCode>,
         hidden_find_attempts: Arc<AtomicUsize>,
     }
 
@@ -1385,6 +1594,7 @@ mod tests {
                 torrents: Arc::new(Mutex::new(torrents)),
                 deleted: Arc::new(Mutex::new(Vec::new())),
                 delete_error_status: None,
+                confirmation_error_status: None,
                 hidden_find_attempts: Arc::new(AtomicUsize::new(0)),
             }
         }
@@ -1437,6 +1647,16 @@ mod tests {
             {
                 return Ok(None);
             }
+            if let Some(status) = self.confirmation_error_status
+                && self
+                    .deleted
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|deleted| deleted.eq_ignore_ascii_case(infohash))
+            {
+                return Err(DownloaderError::Http(status));
+            }
             Ok(self
                 .torrents
                 .lock()
@@ -1482,6 +1702,19 @@ mod tests {
             default_torrent_upload_limit_bytes_per_sec: None,
             default_torrent_download_limit_bytes_per_sec: None,
             enabled: true,
+        }
+    }
+
+    fn site_config() -> SiteAccountConfig {
+        SiteAccountConfig {
+            id: "s".to_owned(),
+            name: "s".to_owned(),
+            plugin_id: "carpt".to_owned(),
+            base_url: Url::parse("http://127.0.0.1:1").unwrap(),
+            enabled: true,
+            credentials: BTreeMap::new(),
+            max_pages: 1,
+            request_interval_secs: 0,
         }
     }
 
@@ -1881,6 +2114,158 @@ mod tests {
                 .await
                 .unwrap(),
             2
+        );
+        close_test_database(database, path).await;
+    }
+
+    #[tokio::test]
+    async fn delete_confirmation_http_error_does_not_trip_breaker() {
+        for status in [
+            reqwest::StatusCode::BAD_REQUEST,
+            reqwest::StatusCode::FORBIDDEN,
+        ] {
+            let (database, path) = test_database("delete-confirmation-unknown").await;
+            let hash = "dcdefabcdefabcdefabcdefabcdefabcdefabcde";
+            database
+                .record_successful_add("d", hash, "site", "torrent", "rule", 1)
+                .await
+                .unwrap();
+            database
+                .record_delete_failure("d", hash, "first")
+                .await
+                .unwrap();
+            database
+                .record_delete_failure("d", hash, "second")
+                .await
+                .unwrap();
+            let mut mock = MockDownloader::new([50], vec![managed_view(hash)]);
+            mock.confirmation_error_status = Some(status);
+            let mut config = AppConfig::default();
+            config.system.deletion_attempt_interval_secs = 0;
+
+            let report = reclaim_with_downloader(
+                &config,
+                &database,
+                &downloader_config(),
+                Some(&deletion_policy()),
+                &mock,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(report.state, InstanceState::SpaceUnknown);
+            assert_eq!(report.failed, 0);
+            assert!(!report.global_paused);
+            assert!(!database.global_paused().await.unwrap());
+            assert_eq!(
+                database
+                    .delete_failure_count_since(utc_now_seconds() - 24 * 60 * 60)
+                    .await
+                    .unwrap(),
+                2
+            );
+            close_test_database(database, path).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn config_guard_stops_reclaim_before_the_next_candidate() {
+        let (database, path) = test_database("reclaim-config-guard").await;
+        let first_hash = "e111111111111111111111111111111111111111";
+        let second_hash = "e222222222222222222222222222222222222222";
+        let third_hash = "e333333333333333333333333333333333333333";
+        let mock = MockDownloader::new(
+            [50, 50],
+            vec![
+                managed_view(first_hash),
+                managed_view(second_hash),
+                managed_view(third_hash),
+            ],
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let guard_calls = calls.clone();
+        let guard: FlowGuard =
+            Arc::new(move || guard_calls.fetch_add(1, AtomicOrdering::AcqRel) == 0);
+        let mut config = AppConfig::default();
+        config.system.deletion_attempt_interval_secs = 0;
+
+        let report = reclaim_with_downloader_guarded(
+            &config,
+            &database,
+            &downloader_config(),
+            Some(&deletion_policy()),
+            &mock,
+            &guard,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.state, InstanceState::RuleSuspended);
+        assert_eq!(report.deleted, 1);
+        assert_eq!(mock.deleted.lock().unwrap().len(), 1);
+        close_test_database(database, path).await;
+    }
+
+    #[tokio::test]
+    async fn pending_add_is_reconciled_when_the_task_becomes_visible_late() {
+        let (database, path) = test_database("pending-add-reconcile").await;
+        let hash = "f1234567890abcdef1234567890abcdef1234567";
+        database
+            .try_claim_add("carpt", "1", "d", "r", hash, 120)
+            .await
+            .unwrap();
+        database
+            .mark_add_pending("carpt", "1", "still indexing", 30)
+            .await
+            .unwrap();
+        let mock = MockDownloader::new([150], vec![managed_view(hash)]);
+
+        reconcile_add_attempt(
+            &database,
+            &site_config(),
+            &rule(),
+            &downloader_config(),
+            &mock,
+            "1",
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            database
+                .was_site_torrent_downloaded("carpt", "1")
+                .await
+                .unwrap()
+        );
+        assert!(
+            database
+                .add_attempt_record("carpt", "1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let managed = database
+            .active_managed_torrent("d", hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(managed.site_plugin_id, "carpt");
+        assert_eq!(managed.site_torrent_id, "1");
+        close_test_database(database, path).await;
+    }
+
+    #[tokio::test]
+    async fn manual_scan_explains_the_persisted_global_pause() {
+        let (database, path) = test_database("scan-global-pause").await;
+        database.set_global_paused(true).await.unwrap();
+
+        let report = scan_rule(&AppConfig::default(), &database, "missing")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            report.skip_reason.as_deref(),
+            Some("自动任务已因删除失败进入全局暂停，请先检查并手工恢复")
         );
         close_test_database(database, path).await;
     }

@@ -89,10 +89,15 @@ pub struct MTeamPlugin {
     client: Client,
     base_url: Url,
     token: String,
+    request_interval: Duration,
 }
 
 impl MTeamPlugin {
-    pub fn new(base_url: Url, token: String) -> Result<Self, SiteError> {
+    pub fn new(
+        base_url: Url,
+        token: String,
+        request_interval: Duration,
+    ) -> Result<Self, SiteError> {
         if token.trim().is_empty() {
             return Err(SiteError::MissingCredential("API Token"));
         }
@@ -105,6 +110,7 @@ impl MTeamPlugin {
                 .build()?,
             base_url,
             token,
+            request_interval,
         })
     }
 
@@ -142,6 +148,51 @@ impl MTeamPlugin {
             .cloned()
             .ok_or_else(|| SiteError::InvalidResponse("缺少 data 字段".to_owned()))
     }
+
+    async fn search_discount(
+        &self,
+        keyword: Option<&str>,
+        page: u32,
+        page_size: u32,
+        discount: &str,
+    ) -> Result<SearchPage, SiteError> {
+        let mut payload = json!({
+            "pageNumber": page,
+            "pageSize": page_size,
+            "mode": "normal",
+            "sortField": "CREATED_DATE",
+            "sortDirection": "DESC",
+            "discount": discount,
+        });
+        if let Some(keyword) = keyword.filter(|value| !value.trim().is_empty()) {
+            payload["keyword"] = Value::String(keyword.trim().to_owned());
+        }
+        let data = self
+            .api_response(
+                self.client
+                    .post(self.endpoint("torrent/search")?)
+                    .header(reqwest::header::ACCEPT, "application/json")
+                    .body(payload.to_string()),
+            )
+            .await?;
+        let rows = data
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or_else(|| SiteError::InvalidResponse("搜索结果缺少 data.data 数组".to_owned()))?;
+        let torrents = rows.iter().filter_map(normalize_mteam_torrent).collect();
+        let total = value_u64(data.get("total"))
+            .or_else(|| value_u64(data.get("totalCount")))
+            .or_else(|| value_u64(data.get("totalElements")));
+        let has_more = total
+            .map(|total| u64::from(page) * u64::from(page_size) < total)
+            .unwrap_or(rows.len() == page_size as usize);
+        Ok(SearchPage {
+            page,
+            total,
+            has_more,
+            torrents,
+        })
+    }
 }
 
 #[async_trait]
@@ -158,40 +209,27 @@ impl SitePlugin for MTeamPlugin {
     ) -> Result<SearchPage, SiteError> {
         let page = page.max(1);
         let page_size = page_size.clamp(1, 100);
-        let mut payload = json!({
-            "pageNumber": page,
-            "pageSize": page_size,
-            "mode": "normal",
-            "sortField": "CREATED_DATE",
-            "sortDirection": "DESC"
-        });
-        if let Some(keyword) = keyword.filter(|value| !value.trim().is_empty()) {
-            payload["keyword"] = Value::String(keyword.trim().to_owned());
-        }
-        let data = self
-            // M-Team expects a raw JSON string here and rejects the usual
-            // application/json content type used by RequestBuilder::json.
-            .api_response(
-                self.client
-                    .post(self.endpoint("torrent/search")?)
-                    .header(reqwest::header::ACCEPT, "application/json")
-                    .body(payload.to_string()),
-            )
+        let free = self
+            .search_discount(keyword, page, page_size, "FREE")
             .await?;
-        let rows = data
-            .get("data")
-            .and_then(Value::as_array)
-            .ok_or_else(|| SiteError::InvalidResponse("搜索结果缺少 data.data 数组".to_owned()))?;
-        let torrents = rows
-            .iter()
-            .filter_map(normalize_mteam_torrent)
-            .collect::<Vec<_>>();
-        let total = value_u64(data.get("total"))
-            .or_else(|| value_u64(data.get("totalCount")))
-            .or_else(|| value_u64(data.get("totalElements")));
-        let has_more = total
-            .map(|total| u64::from(page) * u64::from(page_size) < total)
-            .unwrap_or(rows.len() == page_size as usize);
+        if !self.request_interval.is_zero() {
+            tokio::time::sleep(self.request_interval).await;
+        }
+        let two_x_free = self
+            .search_discount(keyword, page, page_size, "_2X_FREE")
+            .await?;
+        let mut seen = HashSet::new();
+        let torrents = free
+            .torrents
+            .into_iter()
+            .chain(two_x_free.torrents)
+            .filter(|torrent| seen.insert(torrent.id.clone()))
+            .collect();
+        let total = free
+            .total
+            .zip(two_x_free.total)
+            .map(|(left, right)| left + right);
+        let has_more = free.has_more || two_x_free.has_more;
         Ok(SearchPage {
             page,
             total,
@@ -760,15 +798,12 @@ fn normalize_mteam_torrent(row: &Value) -> Option<NormalizedTorrent> {
     let global_discount = promotion
         .and_then(|value| value.get("discount"))
         .and_then(Value::as_str);
-    let selected_discount = match global_discount {
-        Some(value) if promo_priority(value) > promo_priority(own_discount) => value,
-        _ => own_discount,
-    };
-    let promo_ends_at = if Some(selected_discount) == global_discount {
-        promotion.and_then(|value| parse_timestamp(value.get("endTime")))
-    } else {
-        parse_timestamp(status.get("discountEndTime"))
-    };
+    let (promo, promo_ends_at) = select_mteam_promo(
+        own_discount,
+        parse_timestamp(status.get("discountEndTime")),
+        global_discount,
+        promotion.and_then(|value| parse_timestamp(value.get("endTime"))),
+    );
     let labels = row
         .get("labelsNew")
         .and_then(Value::as_array)
@@ -789,11 +824,7 @@ fn normalize_mteam_torrent(row: &Value) -> Option<NormalizedTorrent> {
             .map(str::to_owned),
         size_bytes: value_u64(row.get("size")),
         published_at: parse_timestamp(row.get("createdDate")),
-        promo: match selected_discount {
-            "FREE" => PromoKind::Free,
-            "_2X_FREE" => PromoKind::TwoXFree,
-            _ => PromoKind::Other,
-        },
+        promo,
         promo_ends_at,
         hit_and_run: row.get("labelsNew").and_then(Value::as_array).map(|_| {
             labels.iter().any(|label| {
@@ -807,14 +838,43 @@ fn normalize_mteam_torrent(row: &Value) -> Option<NormalizedTorrent> {
     })
 }
 
-fn promo_priority(value: &str) -> u8 {
+fn select_mteam_promo(
+    own_discount: &str,
+    own_end: Option<i64>,
+    global_discount: Option<&str>,
+    global_end: Option<i64>,
+) -> (PromoKind, Option<i64>) {
+    let own = mteam_promo_kind(own_discount);
+    let global = global_discount.map_or(PromoKind::Other, mteam_promo_kind);
+    match mteam_promo_rank(own).cmp(&mteam_promo_rank(global)) {
+        std::cmp::Ordering::Greater => (own, own_end),
+        std::cmp::Ordering::Less => (global, global_end),
+        std::cmp::Ordering::Equal if own == PromoKind::Other => (PromoKind::Other, None),
+        std::cmp::Ordering::Equal => (own, later_known_time(own_end, global_end)),
+    }
+}
+
+fn mteam_promo_kind(value: &str) -> PromoKind {
     match value {
-        "FREE" => 5,
-        "_2X_FREE" => 4,
-        "PERCENT_50" => 3,
-        "_2X_PERCENT_50" => 2,
-        "_2X" => 1,
-        _ => 0,
+        "FREE" => PromoKind::Free,
+        "_2X_FREE" => PromoKind::TwoXFree,
+        _ => PromoKind::Other,
+    }
+}
+
+const fn mteam_promo_rank(value: PromoKind) -> u8 {
+    match value {
+        PromoKind::TwoXFree => 2,
+        PromoKind::Free => 1,
+        PromoKind::Other => 0,
+    }
+}
+
+fn later_known_time(left: Option<i64>, right: Option<i64>) -> Option<i64> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.max(right)),
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
     }
 }
 
@@ -956,5 +1016,17 @@ mod tests {
         let torrent = normalize_mteam_torrent(&row).unwrap();
         assert_eq!(torrent.size_bytes, None);
         assert_eq!(torrent.hit_and_run, None);
+    }
+
+    #[test]
+    fn mteam_overlapping_promotions_keep_stronger_kind_and_later_same_kind_end() {
+        assert_eq!(
+            select_mteam_promo("_2X_FREE", Some(100), Some("FREE"), Some(200)),
+            (PromoKind::TwoXFree, Some(100))
+        );
+        assert_eq!(
+            select_mteam_promo("FREE", Some(300), Some("FREE"), Some(200)),
+            (PromoKind::Free, Some(300))
+        );
     }
 }

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc,
@@ -26,13 +26,15 @@ use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::{
-    sync::{Mutex, RwLock},
+    sync::{Mutex, OwnedMutexGuard, RwLock},
     time::Instant,
 };
 use tower_sessions::{Expiry, Session, SessionManagerLayer, cookie::SameSite};
 use tracing::{error, info, warn};
 
 const SESSION_ADMIN_ID: &str = "admin_id";
+const SESSION_AUTH_VERSION: &str = "auth_version";
+const SEARCH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 #[derive(Clone)]
 struct AppState {
@@ -41,6 +43,15 @@ struct AppState {
     config_revision: Arc<AtomicU64>,
     database: Database,
     downloader_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    site_gates: Arc<Mutex<HashMap<String, Arc<Mutex<Instant>>>>>,
+    scheduled_jobs: Arc<Mutex<HashSet<String>>>,
+    search_cache: Arc<Mutex<HashMap<(String, String), CachedTorrent>>>,
+}
+
+#[derive(Clone)]
+struct CachedTorrent {
+    torrent: NormalizedTorrent,
+    expires_at: Instant,
 }
 
 impl AppState {
@@ -50,6 +61,52 @@ impl AppState {
             .entry(downloader_id.to_owned())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+
+    async fn acquire_site_gate(&self, site_id: &str) -> OwnedMutexGuard<Instant> {
+        let gate = {
+            let mut gates = self.site_gates.lock().await;
+            gates
+                .entry(site_id.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(Instant::now())))
+                .clone()
+        };
+        let guard = gate.lock_owned().await;
+        let delay = guard.saturating_duration_since(Instant::now());
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        guard
+    }
+
+    async fn start_scheduled_job(&self, key: &str) -> bool {
+        self.scheduled_jobs.lock().await.insert(key.to_owned())
+    }
+
+    async fn finish_scheduled_job(&self, key: &str) {
+        self.scheduled_jobs.lock().await.remove(key);
+    }
+
+    async fn cache_search_result(&self, site_id: &str, torrent: NormalizedTorrent) {
+        let now = Instant::now();
+        let mut cache = self.search_cache.lock().await;
+        cache.retain(|_, item| item.expires_at > now);
+        cache.insert(
+            (site_id.to_owned(), torrent.id.clone()),
+            CachedTorrent {
+                torrent,
+                expires_at: now + SEARCH_CACHE_TTL,
+            },
+        );
+    }
+
+    async fn cached_torrent(&self, site_id: &str, torrent_id: &str) -> Option<NormalizedTorrent> {
+        let now = Instant::now();
+        let mut cache = self.search_cache.lock().await;
+        cache.retain(|_, item| item.expires_at > now);
+        cache
+            .get(&(site_id.to_owned(), torrent_id.to_owned()))
+            .map(|item| item.torrent.clone())
     }
 }
 
@@ -99,7 +156,7 @@ struct TorrentSearchRequest {
 #[serde(deny_unknown_fields)]
 struct TorrentSubmitRequest {
     rule_id: String,
-    torrent: NormalizedTorrent,
+    torrent_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -220,6 +277,9 @@ async fn main() -> Result<()> {
         config_revision: Arc::new(AtomicU64::new(1)),
         database,
         downloader_locks: Arc::new(Mutex::new(HashMap::new())),
+        site_gates: Arc::new(Mutex::new(HashMap::new())),
+        scheduled_jobs: Arc::new(Mutex::new(HashSet::new())),
+        search_cache: Arc::new(Mutex::new(HashMap::new())),
     };
     tokio::spawn(run_scheduler(state.clone()));
     let app = router(state);
@@ -269,24 +329,59 @@ async fn downloader_statuses(
     State(state): State<AppState>,
     session: Session,
 ) -> Result<Json<Vec<DownloaderRuntimeStatus>>, ApiError> {
-    require_admin(&session).await?;
+    require_admin(&state, &session).await?;
     let config = state.config.read().await.clone();
     let mut statuses = Vec::with_capacity(config.downloaders.len());
-    for configured in &config.downloaders {
-        let status = match pt_flow_engine::downloader_status(&config, &configured.id).await {
-            Ok(status) => status,
-            Err(error) => DownloaderRuntimeStatus {
+    statuses.resize_with(config.downloaders.len(), || None);
+    let mut jobs = tokio::task::JoinSet::new();
+    for (index, configured) in config.downloaders.iter().enumerate() {
+        if !configured.enabled {
+            statuses[index] = Some(DownloaderRuntimeStatus {
                 id: configured.id.clone(),
                 connected: false,
                 version: None,
                 uploaded_bytes: None,
                 free_space_bytes: None,
-                error: Some(format!("{error:#}")),
-            },
-        };
-        statuses.push(status);
+                error: Some("下载器已停用".to_owned()),
+            });
+            continue;
+        }
+        let task_config = config.clone();
+        let downloader_id = configured.id.clone();
+        jobs.spawn(async move {
+            let status = match tokio::time::timeout(
+                std::time::Duration::from_secs(45),
+                pt_flow_engine::downloader_status(&task_config, &downloader_id),
+            )
+            .await
+            {
+                Ok(Ok(status)) => status,
+                Ok(Err(error)) => DownloaderRuntimeStatus {
+                    id: downloader_id.clone(),
+                    connected: false,
+                    version: None,
+                    uploaded_bytes: None,
+                    free_space_bytes: None,
+                    error: Some(format!("{error:#}")),
+                },
+                Err(_) => DownloaderRuntimeStatus {
+                    id: downloader_id.clone(),
+                    connected: false,
+                    version: None,
+                    uploaded_bytes: None,
+                    free_space_bytes: None,
+                    error: Some("连接测试超过 45 秒".to_owned()),
+                },
+            };
+            (index, status)
+        });
     }
-    Ok(Json(statuses))
+    while let Some(result) = jobs.join_next().await {
+        if let Ok((index, status)) = result {
+            statuses[index] = Some(status);
+        }
+    }
+    Ok(Json(statuses.into_iter().flatten().collect()))
 }
 
 async fn test_downloader(
@@ -294,7 +389,7 @@ async fn test_downloader(
     session: Session,
     Path(downloader_id): Path<String>,
 ) -> Result<Json<DownloaderRuntimeStatus>, ApiError> {
-    require_admin(&session).await?;
+    require_admin(&state, &session).await?;
     let config = state.config.read().await.clone();
     pt_flow_engine::downloader_status(&config, &downloader_id)
         .await
@@ -307,10 +402,18 @@ async fn test_site(
     session: Session,
     Path(site_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&session).await?;
+    require_admin(&state, &session).await?;
     let config = state.config.read().await.clone();
-    pt_flow_engine::test_site_connection(&config, &site_id)
-        .await
+    let interval = config
+        .sites
+        .iter()
+        .find(|site| site.id == site_id)
+        .map(|site| site.request_interval_secs)
+        .unwrap_or(0);
+    let mut site_gate = state.acquire_site_gate(&site_id).await;
+    let result = pt_flow_engine::test_site_connection(&config, &site_id).await;
+    defer_site_gate(&mut site_gate, interval);
+    result
         .map(|()| Json(json!({ "connected": true })))
         .map_err(ApiError::operation)
 }
@@ -320,9 +423,16 @@ async fn search_torrents(
     session: Session,
     Json(input): Json<TorrentSearchRequest>,
 ) -> Result<Json<SearchResult>, ApiError> {
-    require_admin(&session).await?;
+    require_admin(&state, &session).await?;
     let config = state.config.read().await.clone();
-    pt_flow_engine::search_torrents(
+    let interval = config
+        .sites
+        .iter()
+        .find(|site| site.id == input.site_id)
+        .map(|site| site.request_interval_secs)
+        .unwrap_or(0);
+    let mut site_gate = state.acquire_site_gate(&input.site_id).await;
+    let result = pt_flow_engine::search_torrents(
         &config,
         &state.database,
         &input.site_id,
@@ -331,9 +441,15 @@ async fn search_torrents(
         input.page.unwrap_or(1).max(1),
         input.page_size.unwrap_or(50).clamp(1, 100),
     )
-    .await
-    .map(Json)
-    .map_err(ApiError::operation)
+    .await;
+    defer_site_gate(&mut site_gate, interval);
+    let result = result.map_err(ApiError::operation)?;
+    for evaluated in &result.torrents {
+        state
+            .cache_search_result(&input.site_id, evaluated.torrent.clone())
+            .await;
+    }
+    Ok(Json(result))
 }
 
 async fn submit_torrent(
@@ -341,7 +457,8 @@ async fn submit_torrent(
     session: Session,
     Json(input): Json<TorrentSubmitRequest>,
 ) -> Result<Json<SubmissionResult>, ApiError> {
-    require_admin(&session).await?;
+    require_admin(&state, &session).await?;
+    let expected_revision = state.config_revision.load(Ordering::Acquire);
     let config = state.config.read().await.clone();
     let downloader_id = config
         .download_rules
@@ -349,15 +466,41 @@ async fn submit_torrent(
         .find(|rule| rule.id == input.rule_id)
         .map(|rule| rule.downloader_id.clone())
         .ok_or_else(|| ApiError::operation("自动下载规则不存在"))?;
+    let site_id = config
+        .download_rules
+        .iter()
+        .find(|rule| rule.id == input.rule_id)
+        .map(|rule| rule.site_account_id.clone())
+        .ok_or_else(|| ApiError::operation("自动下载规则不存在"))?;
+    let torrent = state
+        .cached_torrent(&site_id, &input.torrent_id)
+        .await
+        .ok_or_else(|| ApiError::unprocessable("检索结果已过期，请重新检索后提交"))?;
+    let interval = config
+        .sites
+        .iter()
+        .find(|site| site.id == site_id)
+        .map(|site| site.request_interval_secs)
+        .unwrap_or(0);
     let _flow = state
         .downloader_lock(&downloader_id)
         .await
         .lock_owned()
         .await;
-    pt_flow_engine::submit_torrent(&config, &state.database, &input.rule_id, input.torrent)
-        .await
-        .map(Json)
-        .map_err(ApiError::operation)
+    let mut site_gate = state.acquire_site_gate(&site_id).await;
+    let revision = state.config_revision.clone();
+    let guard: pt_flow_engine::FlowGuard =
+        Arc::new(move || revision.load(Ordering::Acquire) == expected_revision);
+    let result = pt_flow_engine::submit_torrent_guarded(
+        &config,
+        &state.database,
+        &input.rule_id,
+        torrent,
+        &guard,
+    )
+    .await;
+    defer_site_gate(&mut site_gate, interval);
+    result.map(Json).map_err(ApiError::operation)
 }
 
 async fn scan_rule_now(
@@ -365,7 +508,8 @@ async fn scan_rule_now(
     session: Session,
     Path(rule_id): Path<String>,
 ) -> Result<Json<ScanReport>, ApiError> {
-    require_admin(&session).await?;
+    require_admin(&state, &session).await?;
+    let expected_revision = state.config_revision.load(Ordering::Acquire);
     let config = state.config.read().await.clone();
     let downloader_id = config
         .download_rules
@@ -373,15 +517,31 @@ async fn scan_rule_now(
         .find(|rule| rule.id == rule_id)
         .map(|rule| rule.downloader_id.clone())
         .ok_or_else(|| ApiError::operation("自动下载规则不存在"))?;
+    let site_id = config
+        .download_rules
+        .iter()
+        .find(|rule| rule.id == rule_id)
+        .map(|rule| rule.site_account_id.clone())
+        .ok_or_else(|| ApiError::operation("自动下载规则不存在"))?;
+    let interval = config
+        .sites
+        .iter()
+        .find(|site| site.id == site_id)
+        .map(|site| site.request_interval_secs)
+        .unwrap_or(0);
     let _flow = state
         .downloader_lock(&downloader_id)
         .await
         .lock_owned()
         .await;
-    pt_flow_engine::scan_rule(&config, &state.database, &rule_id)
-        .await
-        .map(Json)
-        .map_err(ApiError::operation)
+    let mut site_gate = state.acquire_site_gate(&site_id).await;
+    let revision = state.config_revision.clone();
+    let guard: pt_flow_engine::FlowGuard =
+        Arc::new(move || revision.load(Ordering::Acquire) == expected_revision);
+    let result =
+        pt_flow_engine::scan_rule_guarded(&config, &state.database, &rule_id, &guard).await;
+    defer_site_gate(&mut site_gate, interval);
+    result.map(Json).map_err(ApiError::operation)
 }
 
 async fn preview_deletion_policy(
@@ -389,7 +549,7 @@ async fn preview_deletion_policy(
     session: Session,
     Path(policy_id): Path<String>,
 ) -> Result<Json<DeletionPreview>, ApiError> {
-    require_admin(&session).await?;
+    require_admin(&state, &session).await?;
     let config = state.config.read().await.clone();
     let downloader_id = config
         .deletion_policies
@@ -411,6 +571,7 @@ async fn preview_deletion_policy(
 async fn run_scheduler(state: AppState) {
     let mut scan_due = HashMap::<String, Instant>::new();
     let mut reclaim_due = HashMap::<String, Instant>::new();
+    let mut sync_due = HashMap::<String, Instant>::new();
     let mut timer = tokio::time::interval(std::time::Duration::from_secs(10));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -419,15 +580,47 @@ async fn run_scheduler(state: AppState) {
         if !config.system.auto_tasks_enabled {
             continue;
         }
-        match state.database.global_paused().await {
-            Ok(true) => continue,
-            Ok(false) => {}
+        let global_paused = match state.database.global_paused().await {
+            Ok(paused) => paused,
             Err(error) => {
                 error!(%error, "failed to read global pause state");
                 continue;
             }
-        }
+        };
         let now = Instant::now();
+        sync_due.retain(|id, _| {
+            config
+                .downloaders
+                .iter()
+                .any(|downloader| downloader.id == *id && downloader.enabled)
+        });
+        for downloader in config
+            .downloaders
+            .iter()
+            .filter(|downloader| downloader.enabled)
+        {
+            if !scheduler_deadline_reached(
+                &mut sync_due,
+                &downloader.id,
+                now,
+                std::time::Duration::from_secs(config.system.reconnect_interval_secs.max(1)),
+            ) {
+                continue;
+            }
+            let key = format!("sync:{}", downloader.id);
+            if !state.start_scheduled_job(&key).await {
+                continue;
+            }
+            let task_state = state.clone();
+            let downloader_id = downloader.id.clone();
+            tokio::spawn(async move {
+                run_scheduled_sync(task_state.clone(), downloader_id).await;
+                task_state.finish_scheduled_job(&key).await;
+            });
+        }
+        if global_paused {
+            continue;
+        }
         reclaim_due.retain(|id, _| {
             config
                 .deletion_policies
@@ -449,8 +642,13 @@ async fn run_scheduler(state: AppState) {
             }
             let task_state = state.clone();
             let downloader_id = policy.downloader_id.clone();
+            let key = format!("reclaim:{downloader_id}");
+            if !state.start_scheduled_job(&key).await {
+                continue;
+            }
             tokio::spawn(async move {
-                run_scheduled_reclaim(task_state, downloader_id).await;
+                run_scheduled_reclaim(task_state.clone(), downloader_id).await;
+                task_state.finish_scheduled_job(&key).await;
             });
         }
 
@@ -477,8 +675,13 @@ async fn run_scheduler(state: AppState) {
             }
             let task_state = state.clone();
             let rule_id = rule.id.clone();
+            let key = format!("scan:{rule_id}");
+            if !state.start_scheduled_job(&key).await {
+                continue;
+            }
             tokio::spawn(async move {
-                run_scheduled_scan(task_state, rule_id).await;
+                run_scheduled_scan(task_state.clone(), rule_id).await;
+                task_state.finish_scheduled_job(&key).await;
             });
         }
     }
@@ -486,14 +689,22 @@ async fn run_scheduler(state: AppState) {
 
 async fn run_scheduled_reclaim(state: AppState, downloader_id: String) {
     let lock = state.downloader_lock(&downloader_id).await;
-    let Ok(_flow) = lock.try_lock_owned() else {
-        return;
-    };
+    let _flow = lock.lock_owned().await;
+    let expected_revision = state.config_revision.load(Ordering::Acquire);
     let current_config = state.config.read().await.clone();
     if !automatic_reclaim_enabled(&current_config, &downloader_id) {
         return;
     }
-    match pt_flow_engine::reclaim_downloader(&current_config, &state.database, &downloader_id).await
+    let revision = state.config_revision.clone();
+    let guard: pt_flow_engine::FlowGuard =
+        Arc::new(move || revision.load(Ordering::Acquire) == expected_revision);
+    match pt_flow_engine::reclaim_downloader_guarded(
+        &current_config,
+        &state.database,
+        &downloader_id,
+        &guard,
+    )
+    .await
     {
         Ok(report) => {
             info!(downloader_id = %report.downloader_id, state = ?report.state, free_space_bytes = report.free_space_bytes, threshold_bytes = report.threshold_bytes, candidates = report.candidate_count, deleted = report.deleted, failed = report.failed, "space reclaim check completed");
@@ -528,18 +739,30 @@ async fn run_scheduled_scan(state: AppState, rule_id: String) {
         return;
     };
     let lock = state.downloader_lock(&rule.downloader_id).await;
-    let Ok(_flow) = lock.try_lock_owned() else {
-        return;
-    };
+    let _flow = lock.lock_owned().await;
+    let expected_revision = state.config_revision.load(Ordering::Acquire);
     let current_config = state.config.read().await.clone();
     if !automatic_scan_enabled(&current_config, &rule_id)
         || state.database.global_paused().await.unwrap_or(true)
     {
         return;
     }
-    match pt_flow_engine::scan_rule(&current_config, &state.database, &rule_id).await {
+    let interval = current_config
+        .sites
+        .iter()
+        .find(|site| site.id == rule.site_account_id)
+        .map(|site| site.request_interval_secs)
+        .unwrap_or(0);
+    let mut site_gate = state.acquire_site_gate(&rule.site_account_id).await;
+    let revision = state.config_revision.clone();
+    let guard: pt_flow_engine::FlowGuard =
+        Arc::new(move || revision.load(Ordering::Acquire) == expected_revision);
+    let result =
+        pt_flow_engine::scan_rule_guarded(&current_config, &state.database, &rule_id, &guard).await;
+    defer_site_gate(&mut site_gate, interval);
+    match result {
         Ok(report) => {
-            info!(%rule_id, inspected = report.inspected, eligible = report.eligible, added = report.added, skipped = report.skipped, failed = report.failed, "automatic scan completed");
+            info!(%rule_id, inspected = report.inspected, eligible = report.eligible, added = report.added, skipped = report.skipped, failed = report.failed, skip_reason = ?report.skip_reason, "automatic scan completed");
             let detail = json!({
                 "rule_id": rule_id,
                 "inspected": report.inspected,
@@ -547,6 +770,7 @@ async fn run_scheduled_scan(state: AppState, rule_id: String) {
                 "added": report.added,
                 "skipped": report.skipped,
                 "failed": report.failed,
+                "skip_reason": report.skip_reason,
             })
             .to_string();
             let _ = state
@@ -581,6 +805,16 @@ async fn run_scheduled_scan(state: AppState, rule_id: String) {
     }
 }
 
+async fn run_scheduled_sync(state: AppState, downloader_id: String) {
+    let lock = state.downloader_lock(&downloader_id).await;
+    let _flow = lock.lock_owned().await;
+    let config = state.config.read().await.clone();
+    match pt_flow_engine::sync_downloader_state(&config, &state.database, &downloader_id).await {
+        Ok(count) => info!(%downloader_id, managed_count = count, "downloader state synchronized"),
+        Err(error) => warn!(%downloader_id, %error, "downloader state synchronization failed"),
+    }
+}
+
 fn scheduler_deadline_reached(
     due: &mut HashMap<String, Instant>,
     id: &str,
@@ -598,6 +832,10 @@ fn scheduler_deadline_reached(
             true
         }
     }
+}
+
+fn defer_site_gate(gate: &mut OwnedMutexGuard<Instant>, interval_secs: u64) {
+    **gate = Instant::now() + std::time::Duration::from_secs(interval_secs);
 }
 
 fn automatic_scan_enabled(config: &AppConfig, rule_id: &str) -> bool {
@@ -620,7 +858,7 @@ async fn get_config(
     State(state): State<AppState>,
     session: Session,
 ) -> Result<Json<ConfigResponse>, ApiError> {
-    require_admin(&session).await?;
+    require_admin(&state, &session).await?;
     let config = state.config.read().await;
     let (config, saved_secrets) = redact_config(&config);
     Ok(Json(ConfigResponse {
@@ -635,7 +873,7 @@ async fn update_config(
     session: Session,
     Json(input): Json<ConfigUpdateRequest>,
 ) -> Result<Json<ConfigResponse>, ApiError> {
-    require_admin(&session).await?;
+    require_admin(&state, &session).await?;
     let mut current = state.config.write().await;
     if input.revision != state.config_revision.load(Ordering::Acquire) {
         return Err(ApiError::conflict());
@@ -731,6 +969,10 @@ async fn login(
         .insert(SESSION_ADMIN_ID, account.id)
         .await
         .map_err(ApiError::internal)?;
+    session
+        .insert(SESSION_AUTH_VERSION, account.auth_version)
+        .await
+        .map_err(ApiError::internal)?;
     Ok(Json(account))
 }
 
@@ -743,7 +985,7 @@ async fn me(
     State(state): State<AppState>,
     session: Session,
 ) -> Result<Json<AdminAccount>, ApiError> {
-    require_admin(&session).await?;
+    require_admin(&state, &session).await?;
     state
         .database
         .admin_account()
@@ -758,7 +1000,7 @@ async fn change_password(
     session: Session,
     Json(input): Json<PasswordChangeRequest>,
 ) -> Result<StatusCode, ApiError> {
-    require_admin(&session).await?;
+    require_admin(&state, &session).await?;
     if input.new_password.len() < 8 || input.new_password.len() > 256 {
         return Err(ApiError {
             status: StatusCode::UNPROCESSABLE_ENTITY,
@@ -778,11 +1020,6 @@ async fn change_password(
             message: "当前密码不正确".to_owned(),
         });
     }
-    state
-        .database
-        .delete_admin_sessions(1)
-        .await
-        .map_err(ApiError::internal)?;
     session.flush().await.map_err(ApiError::internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -791,7 +1028,7 @@ async fn system_status(
     State(state): State<AppState>,
     session: Session,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&session).await?;
+    require_admin(&state, &session).await?;
     let config = state.config.read().await;
     let global_pause = state
         .database
@@ -818,7 +1055,7 @@ async fn resume_automatic_tasks(
     State(state): State<AppState>,
     session: Session,
 ) -> Result<StatusCode, ApiError> {
-    require_admin(&session).await?;
+    require_admin(&state, &session).await?;
     state
         .database
         .set_global_paused(false)
@@ -840,12 +1077,27 @@ async fn resume_automatic_tasks(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn require_admin(session: &Session) -> Result<i64, ApiError> {
-    session
+async fn require_admin(state: &AppState, session: &Session) -> Result<i64, ApiError> {
+    let admin_id = session
         .get::<i64>(SESSION_ADMIN_ID)
         .await
         .map_err(ApiError::internal)?
-        .ok_or_else(ApiError::unauthorized)
+        .ok_or_else(ApiError::unauthorized)?;
+    let auth_version = session
+        .get::<i64>(SESSION_AUTH_VERSION)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(ApiError::unauthorized)?;
+    let current = state
+        .database
+        .admin_account()
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(ApiError::unauthorized)?;
+    if current.id != admin_id || current.auth_version != auth_version {
+        return Err(ApiError::unauthorized());
+    }
+    Ok(admin_id)
 }
 
 async fn static_asset(uri: axum::http::Uri) -> impl IntoResponse {
@@ -904,6 +1156,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use pt_flow_config::{DownloaderConfig, DownloaderKind, SiteAccountConfig};
+    use pt_flow_site::PromoKind;
     use url::Url;
 
     use super::*;
@@ -1013,6 +1266,9 @@ mod tests {
             config_revision: Arc::new(AtomicU64::new(1)),
             database: database.clone(),
             downloader_locks: Arc::new(Mutex::new(HashMap::new())),
+            site_gates: Arc::new(Mutex::new(HashMap::new())),
+            scheduled_jobs: Arc::new(Mutex::new(HashSet::new())),
+            search_cache: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let first = state.downloader_lock("first").await;
@@ -1026,6 +1282,127 @@ mod tests {
                 .is_ok()
         );
 
+        database.pool().close().await;
+        let _ = tokio::fs::remove_file(&path).await;
+        let _ = tokio::fs::remove_file(path.with_extension("sqlite-wal")).await;
+        let _ = tokio::fs::remove_file(path.with_extension("sqlite-shm")).await;
+    }
+
+    #[tokio::test]
+    async fn downloader_lock_contention_queues_instead_of_dropping_work() {
+        let path = std::env::temp_dir().join(format!(
+            "pt-flow-web-lock-queue-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_file(&path).await;
+        let database = Database::connect(&path).await.unwrap();
+        let state = test_state(&path, database.clone());
+        let lock = state.downloader_lock("shared").await;
+        let first = lock.clone().lock_owned().await;
+        let queued = tokio::spawn(async move {
+            let _second = lock.lock_owned().await;
+            true
+        });
+
+        tokio::task::yield_now().await;
+        assert!(!queued.is_finished());
+        drop(first);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), queued)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+
+        close_test_state(database, path).await;
+    }
+
+    #[tokio::test]
+    async fn site_gate_serializes_accounts_and_enforces_the_deferred_interval() {
+        let path = std::env::temp_dir().join(format!(
+            "pt-flow-web-site-gate-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_file(&path).await;
+        let database = Database::connect(&path).await.unwrap();
+        let state = test_state(&path, database.clone());
+        let mut first = state.acquire_site_gate("site").await;
+        defer_site_gate(&mut first, 1);
+        drop(first);
+        let started = Instant::now();
+
+        let _second = state.acquire_site_gate("site").await;
+
+        assert!(started.elapsed() >= std::time::Duration::from_millis(900));
+        close_test_state(database, path).await;
+    }
+
+    #[tokio::test]
+    async fn search_cache_returns_server_canonical_data_and_rejects_expired_entries() {
+        let path = std::env::temp_dir().join(format!(
+            "pt-flow-web-search-cache-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_file(&path).await;
+        let database = Database::connect(&path).await.unwrap();
+        let state = test_state(&path, database.clone());
+        let canonical = NormalizedTorrent {
+            id: "torrent-1".to_owned(),
+            title: "server title".to_owned(),
+            subtitle: None,
+            size_bytes: Some(123),
+            published_at: Some(456),
+            promo: PromoKind::Free,
+            promo_ends_at: None,
+            hit_and_run: Some(false),
+            seeders: Some(1),
+            leechers: Some(2),
+            completed: Some(3),
+        };
+        state.cache_search_result("site", canonical.clone()).await;
+
+        assert_eq!(
+            state.cached_torrent("site", "torrent-1").await,
+            Some(canonical)
+        );
+        state.search_cache.lock().await.insert(
+            ("site".to_owned(), "expired".to_owned()),
+            CachedTorrent {
+                torrent: NormalizedTorrent {
+                    id: "expired".to_owned(),
+                    title: "expired".to_owned(),
+                    subtitle: None,
+                    size_bytes: None,
+                    published_at: None,
+                    promo: PromoKind::Other,
+                    promo_ends_at: None,
+                    hit_and_run: None,
+                    seeders: None,
+                    leechers: None,
+                    completed: None,
+                },
+                expires_at: Instant::now() - std::time::Duration::from_secs(1),
+            },
+        );
+        assert!(state.cached_torrent("site", "expired").await.is_none());
+
+        close_test_state(database, path).await;
+    }
+
+    fn test_state(path: &std::path::Path, database: Database) -> AppState {
+        AppState {
+            config: Arc::new(RwLock::new(AppConfig::default())),
+            config_path: path.with_extension("json"),
+            config_revision: Arc::new(AtomicU64::new(1)),
+            database,
+            downloader_locks: Arc::new(Mutex::new(HashMap::new())),
+            site_gates: Arc::new(Mutex::new(HashMap::new())),
+            scheduled_jobs: Arc::new(Mutex::new(HashSet::new())),
+            search_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    async fn close_test_state(database: Database, path: PathBuf) {
         database.pool().close().await;
         let _ = tokio::fs::remove_file(&path).await;
         let _ = tokio::fs::remove_file(path.with_extension("sqlite-wal")).await;

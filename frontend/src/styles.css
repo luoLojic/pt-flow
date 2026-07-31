@@ -99,7 +99,7 @@ button, input { font: inherit; }
 
 .status-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   border: 1px solid #dce1e6;
   background: #fff;
   border-radius: 6px;

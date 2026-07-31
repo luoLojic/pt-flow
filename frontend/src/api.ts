@@ -159,6 +159,7 @@ export type ScanReport = {
   added: number
   skipped: number
   failed: number
+  skip_reason: string | null
 }
 
 export type Tri = 'true' | 'false' | 'unknown'
@@ -250,10 +251,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(input),
     }),
-  submitTorrent: (ruleId: string, torrent: NormalizedTorrent) =>
+  submitTorrent: (ruleId: string, torrentId: string) =>
     request<SubmissionResult>('/api/v1/torrents/submit', {
       method: 'POST',
-      body: JSON.stringify({ rule_id: ruleId, torrent }),
+      body: JSON.stringify({ rule_id: ruleId, torrent_id: torrentId }),
     }),
   scanRule: (ruleId: string) =>
     request<ScanReport>(`/api/v1/rules/${encodeURIComponent(ruleId)}/scan`, { method: 'POST' }),

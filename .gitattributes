@@ -1,4 +1,40 @@
+# Normalize repository text for reproducible Linux/container builds.
 * text=auto eol=lf
+
+# Windows-native scripts are checked out with CRLF.
 *.bat text eol=crlf
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
+
+# Explicit text formats.
+*.css text eol=lf
+*.html text eol=lf diff=html
+*.js text eol=lf
+*.json text eol=lf
+*.md text eol=lf diff=markdown
+*.rs text eol=lf
+*.sql text eol=lf
+*.toml text eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+Dockerfile text eol=lf
+
+# Do not attempt text conversion or textual diffs for binary artifacts.
+*.7z binary
+*.db binary
+*.gif binary
+*.gz binary
+*.ico binary
+*.jpeg binary
+*.jpg binary
+*.pdf binary
+*.png binary
+*.sqlite binary
+*.tar binary
+*.torrent binary
+*.webp binary
+*.woff binary
+*.woff2 binary
+*.zip binary

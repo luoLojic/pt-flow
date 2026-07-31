@@ -2,6 +2,8 @@
   "name": "pt-flow-frontend",
   "private": true,
   "version": "0.1.0",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "description": "Web management interface for pt-flow",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -14,7 +16,6 @@
     "lucide-react": "1.27.0",
     "react": "19.2.8",
     "react-dom": "19.2.8",
-    "react-router-dom": "7.18.1",
     "zustand": "5.0.14"
   },
   "devDependencies": {

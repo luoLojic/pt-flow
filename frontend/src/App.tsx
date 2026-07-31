@@ -1,8 +1,7 @@
-import { lazy, Suspense, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Alert, Button, Drawer, Form, Input, Layout, Menu, Result, Skeleton, Space, Typography } from 'antd'
 import { HardDrive, KeyRound, LayoutDashboard, ListFilter, LogOut, Menu as MenuIcon, RadioTower, Search, Settings, SlidersHorizontal, X } from 'lucide-react'
-import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { ApiError, api } from './api'
 
 const AccountPage = lazy(() => import('./pages/AccountPage'))
@@ -27,16 +26,22 @@ const navigation = [
   { key: '/settings', icon: <Settings size={17} />, label: '系统设置' },
   { key: '/account', icon: <KeyRound size={17} />, label: '管理员' },
 ]
+const validPaths = new Set(navigation.map((item) => item.key))
 
-function LoginPage() {
-  const navigate = useNavigate()
+function normalizePath(path: string) {
+  return path !== '/' && path.endsWith('/') ? path.slice(0, -1) : path
+}
+
+type Navigate = (path: string, replace?: boolean) => void
+
+function LoginPage({ navigate }: { navigate: Navigate }) {
   const queryClient = useQueryClient()
   const [errorMessage, setErrorMessage] = useState<string>()
   const login = useMutation({
     mutationFn: ({ username, password }: { username: string; password: string }) => api.login(username, password),
     onSuccess: (account) => {
       queryClient.setQueryData(['me'], account)
-      navigate('/', { replace: true })
+      navigate('/', true)
     },
     onError: (error: ApiError) => setErrorMessage(error.message),
   })
@@ -65,9 +70,7 @@ function LoginPage() {
   )
 }
 
-function ProtectedApp() {
-  const navigate = useNavigate()
-  const location = useLocation()
+function ProtectedApp({ path, navigate }: { path: string; navigate: Navigate }) {
   const queryClient = useQueryClient()
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const account = useQuery({ queryKey: ['me'], queryFn: api.me })
@@ -75,18 +78,24 @@ function ProtectedApp() {
     mutationFn: api.logout,
     onSuccess: () => {
       queryClient.clear()
-      navigate('/login', { replace: true })
+      navigate('/login', true)
     },
   })
 
+  useEffect(() => {
+    if (account.error instanceof ApiError && account.error.status === 401) {
+      navigate('/login', true)
+    }
+  }, [account.error, navigate])
+
   if (account.isLoading) return <div className="loading"><Skeleton active /></div>
-  if (account.error instanceof ApiError && account.error.status === 401) return <Navigate to="/login" replace />
+  if (account.error instanceof ApiError && account.error.status === 401) return null
   if (account.isError) return <Result status="500" title="无法读取登录状态" />
 
   const menu = (
     <Menu
       mode="inline"
-      selectedKeys={[location.pathname]}
+      selectedKeys={[path]}
       items={navigation}
       onClick={({ key }) => {
         navigate(key)
@@ -112,17 +121,14 @@ function ProtectedApp() {
         </Header>
         <Content className="app-content">
           <Suspense fallback={<div className="content-loading"><Skeleton active /></div>}>
-            <Routes>
-              <Route path="/" element={<DashboardPage account={account.data!} />} />
-              <Route path="/sites" element={<SitesPage />} />
-              <Route path="/search" element={<TorrentSearchPage />} />
-              <Route path="/downloaders" element={<DownloadersPage />} />
-              <Route path="/rules" element={<RulesPage />} />
-              <Route path="/deletion-policies" element={<DeletionPoliciesPage />} />
-              <Route path="/settings" element={<SettingsPage />} />
-              <Route path="/account" element={<AccountPage />} />
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
+            {path === '/sites' ? <SitesPage />
+              : path === '/search' ? <TorrentSearchPage />
+                : path === '/downloaders' ? <DownloadersPage />
+                  : path === '/rules' ? <RulesPage />
+                    : path === '/deletion-policies' ? <DeletionPoliciesPage />
+                      : path === '/settings' ? <SettingsPage />
+                        : path === '/account' ? <AccountPage />
+                          : <DashboardPage account={account.data!} />}
           </Suspense>
         </Content>
       </Layout>
@@ -142,12 +148,26 @@ function ProtectedApp() {
 }
 
 export default function App() {
-  return (
-    <BrowserRouter>
-      <Routes>
-        <Route path="/login" element={<LoginPage />} />
-        <Route path="/*" element={<ProtectedApp />} />
-      </Routes>
-    </BrowserRouter>
-  )
+  const initialPath = normalizePath(window.location.pathname)
+  const [path, setPath] = useState(initialPath === '/login' || validPaths.has(initialPath) ? initialPath : '/')
+  const navigate = useCallback<Navigate>((nextPath, replace = false) => {
+    const normalized = normalizePath(nextPath)
+    if (replace) window.history.replaceState(null, '', normalized)
+    else window.history.pushState(null, '', normalized)
+    setPath(normalized)
+  }, [])
+
+  useEffect(() => {
+    if (path !== initialPath) window.history.replaceState(null, '', path)
+    const onPopState = () => {
+      const nextPath = normalizePath(window.location.pathname)
+      setPath(nextPath === '/login' || validPaths.has(nextPath) ? nextPath : '/')
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
+
+  return path === '/login'
+    ? <LoginPage navigate={navigate} />
+    : <ProtectedApp path={path} navigate={navigate} />
 }

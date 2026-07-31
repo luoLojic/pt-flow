@@ -4,6 +4,10 @@
 
 > 当前版本为 `0.1.0`。已经实现 **M-Team / CarPT + qBittorrent** 自动下载和磁盘回收执行链。Transmission、ruTorrent 仍在规划中，配置界面中出现这些选项不代表相应后端已经可用。
 
+> 本项目采用 [PolyForm Noncommercial 1.0.0](LICENSE)：允许个人、学习、研究、公益组织和其他非商业用途使用、修改和分发，但不允许商业用途。由于包含非商业限制，它属于“源码可用（source-available）”，不属于 OSI 定义的开源软件。
+
+项目仍处于 `0.1.x` 阶段，配置和数据库迁移会尽量保持兼容，但尚不承诺稳定 API。升级前请备份完整数据目录并阅读 [CHANGELOG.md](CHANGELOG.md)。
+
 ## 功能
 
 ### 已实现
@@ -230,7 +234,7 @@ npm.cmd --version
 在项目根目录执行：
 
 ```powershell
-cd C:\Users\HP\Desktop\pt\pt-flow
+cd C:\path\to\pt-flow
 
 cd frontend
 npm.cmd ci
@@ -245,7 +249,7 @@ cargo build --release --locked -p pt-flow-web
 ### 启动
 
 ```powershell
-cd C:\Users\HP\Desktop\pt\pt-flow
+cd C:\path\to\pt-flow
 New-Item -ItemType Directory -Force .\data | Out-Null
 
 # 可选：仅首次创建数据库前取消下一行注释并设置初始密码。
@@ -439,7 +443,8 @@ http://host.docker.internal:8080
 Linux/macOS：
 
 ```bash
-export PT_FLOW_ADMIN_PASSWORD='请替换为至少8位的初始密码'
+cp .env.example .env
+# 编辑 .env，将 PT_FLOW_ADMIN_PASSWORD 改成随机长密码。
 docker compose up -d --build
 docker compose logs -f pt-flow
 ```
@@ -447,10 +452,13 @@ docker compose logs -f pt-flow
 Windows PowerShell：
 
 ```powershell
-$env:PT_FLOW_ADMIN_PASSWORD = '请替换为至少8位的初始密码'
+Copy-Item .env.example .env
+# 编辑 .env，将 PT_FLOW_ADMIN_PASSWORD 改成随机长密码。
 docker compose up -d --build
 docker compose logs -f pt-flow
 ```
+
+Compose 配置不会再回退到默认管理员密码；未设置 `PT_FLOW_ADMIN_PASSWORD` 时会直接拒绝启动。
 
 停止但保留数据：
 
@@ -535,6 +543,7 @@ Web 修改配置时会使用临时文件、落盘和原子替换。手工编辑 
 - 不要把 8087 端口直接暴露到公网；远程访问时使用带 TLS 和访问控制的反向代理或 VPN。
 - 限制数据目录和 Docker volume 的访问权限。
 - 日志和审计不得手工加入 Token、Cookie、密码或临时下载链接。
+- 公开 Issue、截图和发布包同样不得包含上述信息；漏洞报告流程见 [SECURITY.md](SECURITY.md)。
 
 ## 备份和恢复
 
@@ -572,6 +581,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cd frontend
 npm ci
 npm run build
+npm audit --registry=https://registry.npmjs.org
 ```
 
 Windows 下把 `npm` 改为 `npm.cmd`。
@@ -651,6 +661,16 @@ curl http://127.0.0.1:8087/api/v1/health
 
 项目将 SQLx 固定为 `0.8.6`，因为 SQLx `0.9.0` 要求 Rust 1.94，而项目记录的工具链是 Rust 1.93.1。不要在未同步升级 Rust 和验证迁移的情况下单独提升 SQLx。
 
+## 贡献与发布
+
+- 开发约定和提交前检查见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- 安全问题和脱敏要求见 [SECURITY.md](SECURITY.md)。
+- 版本变化见 [CHANGELOG.md](CHANGELOG.md)。
+- 本地打标签、构建发布物和敏感信息复核见 [发布清单](docs/RELEASE_CHECKLIST.md)。
+- GitHub Actions 会执行前端构建、Rustfmt、全工作区测试、Clippy 和 release 构建；Dependabot 每月检查 Cargo、npm 和 Actions 依赖。
+
+发布前应再次检查整个 Git 历史，而不只是当前工作区。如果真实凭据曾进入历史，必须先在对应站点或下载器中撤销并轮换，再重写历史。维护者负责执行远端 push、标签和镜像发布操作。
+
 ## 许可证
 
-MIT
+[PolyForm Noncommercial License 1.0.0](LICENSE)。非商业用途可以使用、研究、修改和分发；商业用途需要另行取得授权。

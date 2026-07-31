@@ -1,14 +1,51 @@
+# Rust and frontend build output
 /target/
 /frontend/node_modules/
 /frontend/dist/
 /.npm-cache/
+/coverage/
+*.lcov
+
+# Runtime state and local configuration
 /data/
-.env
-.env.*
-!.env.example
 /config.json
 *.db
 *.db-shm
 *.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
 *.log
+*.pid
 *.tmp
+
+# Secrets and local environment overrides
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+
+# Local agent, editor, and operating-system files
+/.agents/
+/.codex/
+/.idea/
+/.vs/
+/.vscode/
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+
+# Local patches, backups, and audit artifacts
+*.bak
+*.orig
+*.rej
+/*.patch
+/*审计报告*.md

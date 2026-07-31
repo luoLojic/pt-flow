@@ -2,41 +2,42 @@
 
 ## Project Structure & Module Organization
 
-This repository is a Rust 2024 workspace with a React/TypeScript frontend.
+This is a Rust 2024 workspace with a React/TypeScript frontend.
 
-- `crates/pt-flow-core`: shared state, units, and three-valued logic.
-- `crates/pt-flow-config`: configuration models, schema, and validation.
-- `crates/pt-flow-db`: SQLite migrations and persistence.
-- `crates/pt-flow-site`, `pt-flow-downloader`: external service adapters.
-- `crates/pt-flow-engine`: search, submission, scheduling, and deletion rules.
-- `crates/pt-flow-web`: Axum API and embedded frontend host.
-- `frontend/src/pages`: page-level React components; shared code lives directly under `frontend/src`.
-- `*/tests/fixtures`: stable parser and configuration fixtures.
+- `crates/pt-flow-core`: units, time, shared state, and three-valued logic.
+- `crates/pt-flow-config`: configuration models, JSON Schema, and validation.
+- `crates/pt-flow-db`: SQLite migrations, sessions, and runtime persistence.
+- `crates/pt-flow-site` / `pt-flow-downloader`: external service adapters.
+- `crates/pt-flow-engine`: search, submission, reconciliation, scheduling, and deletion rules.
+- `crates/pt-flow-web`: Axum API, authentication, scheduler, and embedded frontend host.
+- `frontend/src/pages`: page components; shared frontend code lives in `frontend/src`.
+- `.github/`: CI, dependency updates, and contribution templates.
+- `docs/`: release procedures. Stable parser samples belong in `*/tests/fixtures`.
 
-Runtime state belongs in `data/`; build output belongs in `target/` and `frontend/dist/`. These paths must remain untracked.
+Runtime state belongs in `data/`; generated output belongs in `target/`, `frontend/dist/`, and `frontend/node_modules/`. These paths remain untracked.
 
 ## Build, Test, and Development Commands
 
-- `cargo fmt --all`: format all Rust crates.
-- `cargo test --workspace`: run unit, async, integration, and documentation tests.
-- `cargo clippy --workspace --all-targets -- -D warnings`: enforce warning-free Rust code.
-- `cd frontend && npm ci && npm run build`: install pinned frontend dependencies, type-check, and build assets.
-- `cd frontend && npm run dev`: run the Vite development server.
-- `cargo build --release --locked -p pt-flow-web`: create the production executable with embedded frontend assets.
-- `cargo run -p pt-flow-web -- --data-dir ./data`: run locally after building frontend assets.
+- `cd frontend && npm ci && npm run build`: install pinned dependencies, type-check, and build assets. Run this before compiling `pt-flow-web`, which embeds `frontend/dist`.
+- `cargo test --workspace --locked`: run all Rust tests.
+- `cargo fmt --all -- --check`: verify Rust formatting.
+- `cargo clippy --workspace --all-targets -- -D warnings`: require warning-free Rust.
+- `cargo build --release --locked -p pt-flow-web`: build the production executable.
+- `cargo run -p pt-flow-web -- --data-dir ./data`: run locally after building the frontend.
+- `cd frontend && npm run dev`: start Vite development mode.
 
 ## Coding Style & Naming Conventions
 
-Use `rustfmt` defaults and idiomatic Rust naming: `snake_case` functions/modules, `PascalCase` types, and descriptive error context in Chinese where user-facing. TypeScript uses two-space indentation, `PascalCase.tsx` page/component files, and `camelCase` local identifiers. Keep site-specific parsing inside site adapters and downloader-specific behavior inside downloader adapters.
+Use `rustfmt` defaults, `snake_case` functions/modules, and `PascalCase` types. TypeScript uses two-space indentation, `PascalCase.tsx` components, and `camelCase` identifiers. Keep protocol parsing in adapters and orchestration in `pt-flow-engine`. User-facing errors and UI text are Simplified Chinese.
 
 ## Testing Guidelines
 
-Place focused Rust tests beside implementation using descriptive `snake_case` names and `#[tokio::test]` for async behavior. Add regression tests for scheduler, deletion-order, persistence, and parser changes. Use mocks and temporary SQLite files; never connect tests to a real tracker or downloader. Run the full Rust checks and frontend build before committing.
+Place focused tests beside implementation with descriptive `snake_case` names and `#[tokio::test]` for async cases. Add regression coverage for concurrency, reconciliation, deletion safety, migrations, and parsers. Use mocks, fixtures, and temporary SQLite databases only; never contact a real tracker or downloader. Run the full CI command set and `npm audit --registry=https://registry.npmjs.org` before release.
 
-## Commit & Pull Request Guidelines
+## Commits & Pull Requests
 
-History uses Conventional Commit prefixes, for example `fix: harden deletion ordering` and `feat: add site support`. Keep commits scoped and do not mix unrelated user changes. Pull requests should explain behavior changes, list verification commands, link relevant issues, and include screenshots for visible UI changes.
+Use Conventional Commits, such as `fix: prevent duplicate torrent claims` or `docs: update deployment guide`. Keep commits scoped. PRs must describe behavior and risk, list verification, link issues, and include screenshots for visible UI changes. Agents must not push, publish, tag, or modify remotes unless explicitly authorized.
 
-## Security & Configuration Tips
+## Security & Licensing
 
-Never commit `data/`, `.env`, cookies, API tokens, passwords, database files, or logs. Update `config.example.json` or `.env.example` only with inert placeholder values. Treat assignment to the qBittorrent `pt-flow` category as authorization for managed deletion.
+Never commit `data/`, `.env`, credentials, private addresses, database files, logs, or usable download URLs. Examples must contain inert placeholders. Treat qBittorrent's `pt-flow` category as deletion authorization. Contributions are released under PolyForm Noncommercial 1.0.0; see `LICENSE`, `SECURITY.md`, and `CONTRIBUTING.md`.
